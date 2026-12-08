@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "truth-gate": {
+      "command": "python3",
+      "args": [
+        "-m",
+        "truth_gate.mcp_server",
+        "--workspace",
+        "/path/to/your/project"
+      ],
+      "env": {
+        "PYTHONPATH": "/path/to/truth-gate"
+      }
+    }
+  }
+}
