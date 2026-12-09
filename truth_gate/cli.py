@@ -7,6 +7,7 @@ import json
 import os
 import sys
 
+from .adapters import SUPPORTED_HOSTS, write_adapter_files
 from .engine import TruthGateEngine
 
 
@@ -35,10 +36,31 @@ def main(argv: list[str] | None = None) -> int:
     verify_p.add_argument("--file", help="Path to file containing candidate response text.")
     verify_p.add_argument("--base-ref", default=None, help="Optional git base ref (e.g. HEAD~1).")
 
+    init_p = sub.add_parser(
+        "init",
+        help="Generate MCP config & rule files for ChatGPT/Codex, Claude, Antigravity, or GrokBuild.",
+    )
+    init_p.add_argument(
+        "host",
+        choices=[*SUPPORTED_HOSTS, "all"],
+        help="Target host platform.",
+    )
+    init_p.add_argument("--overwrite", action="store_true", help="Overwrite existing config files.")
+
     sub.add_parser("status", help="Show current ledger receipt freshness and git dirty files.")
     sub.add_parser("clear", help="Clear all receipts from the session ledger.")
 
     args = parser.parse_args(argv)
+
+    if args.subcommand == "init":
+        result = write_adapter_files(
+            host=args.host,
+            workspace_root=args.workspace,
+            overwrite=args.overwrite,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+
     engine = TruthGateEngine(workspace_root=args.workspace)
 
     if args.subcommand == "run":

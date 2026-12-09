@@ -1,22 +1,25 @@
-"""Pure-stdlib Model Context Protocol (MCP) stdio server for Truth-Gate.
+"""Pure-stdlib Model Context Protocol (MCP) server for Truth-Gate.
 
-Implements JSON-RPC 2.0 over newline-delimited stdin/stdout (MCP 2024-11-05 / 2025-03-26)
-with zero external dependencies.
+Supports two zero-dependency transports:
+- stdio (default): newline-delimited JSON-RPC 2.0 (Claude Code/Desktop, Antigravity, GrokBuild, Codex CLI)
+- http: Streamable HTTP JSON-RPC 2.0 at POST /mcp + GET /health (ChatGPT Connectors, Antigravity serverUrl)
 """
 
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from .engine import TruthGateEngine
 
 SERVER_NAME = "truth-gate"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS_SPEC: list[dict[str, Any]] = [
@@ -172,7 +175,6 @@ class TruthGateMCPServer:
         method = message.get("method")
         params = message.get("params") or {}
 
-        # Notifications have no id and expect no response
         if method and method.startswith("notifications/"):
             return None
 
@@ -309,17 +311,118 @@ class TruthGateMCPServer:
                 sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
 
+    def create_http_server(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        auth_token: str | None = None,
+    ) -> ThreadingHTTPServer:
+        """Build a Streamable HTTP JSON-RPC 2.0 server (for ChatGPT Connectors / remote MCP)."""
+        mcp_server = self
+
+        class MCPHttpHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self) -> bool:
+                if not auth_token:
+                    return True
+                header = self.headers.get("Authorization", "")
+                expected = f"Bearer {auth_token}"
+                return hmac.compare_digest(header, expected)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.rstrip("/") == "/health":
+                    self._send_json(
+                        200,
+                        {
+                            "status": "ok",
+                            "server": SERVER_NAME,
+                            "version": SERVER_VERSION,
+                            "transport": "streamable-http",
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": "Not found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                if self.path.rstrip("/") not in ("/mcp", ""):
+                    self._send_json(404, {"error": "Not found; use POST /mcp"})
+                    return
+                if not self._check_auth():
+                    self._send_json(401, {"error": "Unauthorized"})
+                    return
+
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid Content-Length"})
+                    return
+
+                raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
+                try:
+                    message = json.loads(raw_body)
+                except json.JSONDecodeError as exc:
+                    self._send_json(400, mcp_server._error(None, -32700, f"Parse error: {exc}"))
+                    return
+
+                response = mcp_server.handle_request(message)
+                if response is None:
+                    self.send_response(202)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_json(200, response)
+
+        return ThreadingHTTPServer((host, port), MCPHttpHandler)
+
+    def serve_http(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8765,
+        auth_token: str | None = None,
+    ) -> None:
+        httpd = self.create_http_server(host=host, port=port, auth_token=auth_token)
+        try:
+            httpd.serve_forever()
+        finally:
+            httpd.server_close()
+
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Truth-Gate MCP Server (stdio)")
+    parser = argparse.ArgumentParser(description="Truth-Gate MCP Server (stdio / Streamable HTTP)")
     parser.add_argument(
         "--workspace",
         default=os.environ.get("TRUTH_GATE_WORKSPACE", os.getcwd()),
         help="Target workspace directory (defaults to $TRUTH_GATE_WORKSPACE or cwd).",
     )
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http"],
+        default="stdio",
+        help="MCP transport mode: stdio (default) or http (for ChatGPT Connectors / remote HTTP MCP).",
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8765, help="HTTP bind port (default: 8765).")
+    parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("TRUTH_GATE_AUTH_TOKEN"),
+        help="Optional Bearer token required on POST /mcp in HTTP mode.",
+    )
     args = parser.parse_args(argv)
     server = TruthGateMCPServer(workspace_root=args.workspace)
-    server.serve_stdio()
+    if args.transport == "http":
+        server.serve_http(host=args.host, port=args.port, auth_token=args.auth_token)
+    else:
+        server.serve_stdio()
 
 
 if __name__ == "__main__":

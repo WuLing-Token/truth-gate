@@ -17,7 +17,7 @@
 2. **文件路径、行号与符号**  
    核对引用的路径是否存在、行号有没有越界、函数或类在不在文件里（Python 走 `ast` 解析，JS/TS/Go/Rust 等按声明和词边界匹配）。
 3. **Git diff 一致性**  
-   把“已修复 / 已修改 / 已新增 / 已删除”这类说法和 `git status`、`git diff`（可选 `base_ref..HEAD`）对齐。符号级核对只看改动行和 hunk 标题，不会被相邻的未改动上下文带偏。
+   把“已修复 / 已修改 / 已新增 / 已删除”这类说法和 `git status`、`git diff`（可选 `base_ref..HEAD`）对齐。符号级核对结合 Python AST 行区间与实际改动行，不会被相邻的未改动上下文带偏。
 4. **本地脚本、依赖与环境变量**  
    读取 `package.json`、`pyproject.toml`、`requirements.txt`、`Makefile`、`.env` / 进程环境变量和 `PATH` 可执行文件，拦住随口编出来的脚本名、包名和环境变量。
 
@@ -58,34 +58,34 @@
 
 等代码真的改完、测试也在当前工作区跑通后，再调一次 `truth_gate_verify_response` 才会拿到 `"decision": "APPROVED"` 和绑定当前工作区指纹的 `gate_token`。
 
-## 接入 MCP
+## 宿主适配
 
-克隆仓库后，把下面这段配置加进支持 MCP 的客户端（Cursor、Windsurf、Claude Desktop、Claude Code 或自研 Agent）：
+| 宿主 | 传输方式 | 配置文件 / 接入方式 | 详细说明 |
+| :--- | :--- | :--- | :--- |
+| **ChatGPT**（Codex CLI / Connectors） | `stdio` / `http` | `~/.codex/config.toml` + `POST /mcp` | [adapters/chatgpt](adapters/chatgpt/README.md) |
+| **Claude**（Claude Code / Desktop） | `stdio` | `.mcp.json` + 可选 `Stop` Hook 强制拦截 | [adapters/claude](adapters/claude/README.md) |
+| **Antigravity**（IDE / CLI / SDK） | `stdio` / `http` | `.agents/mcp_config.json` / `McpStdioServer` | [adapters/antigravity](adapters/antigravity/README.md) |
+| **GrokBuild**（CLI / IDE） | `stdio` | `~/.grok/config.toml` / `.cursor/mcp.json` | [adapters/grokbuild](adapters/grokbuild/README.md) |
 
-```json
-{
-  "mcpServers": {
-    "truth-gate": {
-      "command": "python3",
-      "args": ["-m", "truth_gate.mcp_server", "--workspace", "/path/to/your/project"],
-      "env": {
-        "PYTHONPATH": "/path/to/truth-gate"
-      }
-    }
-  }
-}
-```
-
-或者本地安装后直接用命令启动：
+一行命令即可在目标项目里生成对应宿主的配置文件：
 
 ```bash
-pip install -e . --no-build-isolation
-truth-gate-mcp --workspace /path/to/your/project
+python3 -m truth_gate.cli --workspace /path/to/your/project init claude
+python3 -m truth_gate.cli --workspace /path/to/your/project init chatgpt
+python3 -m truth_gate.cli --workspace /path/to/your/project init antigravity
+python3 -m truth_gate.cli --workspace /path/to/your/project init grokbuild
 ```
 
-在项目规则文件（`CLAUDE.md`、`.cursorrules`、`AGENTS.md` 等）里补一句约束：
+需要通过 Streamable HTTP 接入的宿主（例如 ChatGPT Connectors 或 Antigravity `serverUrl`），可直接启动 HTTP 模式：
 
-> 最终回复只要提到“测试/构建通过”“已修改/已修复”或引用了本地路径、符号、脚本，发送前必须先调用 `truth_gate_verify_response`。返回 `BLOCKED` 时不要回复用户，按 `missing_evidence` 补跑验证或改掉不实表述，直到返回 `APPROVED`。
+```bash
+python3 -m truth_gate.mcp_server \
+  --workspace /path/to/your/project \
+  --transport http \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --auth-token "your-secret-token"
+```
 
 ## MCP 工具
 

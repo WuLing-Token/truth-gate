@@ -17,7 +17,7 @@ Pure Python 3.11+ standard library. Zero runtime dependencies.
 2. **File paths, line numbers, and symbols**  
    Verifies referenced paths exist inside the workspace, line ranges are in bounds, and cited symbols exist (via `ast` for Python, declaration/token matching for JS/TS/Go/Rust/etc.).
 3. **Git diff consistency**  
-   Cross-checks "fixed / modified / added / deleted" claims against `git status`, `git diff`, and an optional `base_ref..HEAD`. Symbol-level checks inspect only changed lines and hunk headers, not unchanged context lines.
+   Cross-checks "fixed / modified / added / deleted" claims against `git status`, `git diff`, and an optional `base_ref..HEAD`. Symbol-level checks inspect Python AST line spans and changed diff lines only, not unchanged context lines.
 4. **Local scripts, packages, and env vars**  
    Reads `package.json`, `pyproject.toml`, `requirements.txt`, `Makefile`, `.env` / process env keys, and `PATH` executables to catch nonexistent scripts, packages, or variables.
 
@@ -56,36 +56,36 @@ When an agent tries to say `"All tests passed; fixed verify_token in src/auth.py
 }
 ```
 
-Once the edit lands and tests pass on the current workspace state, `truth_gate_verify_response` returns `"decision": "APPROVED"` along with a short `gate_token` bound to that workspace fingerprint.
+Once the edit lands and tests pass on the current workspace state, `truth_gate_verify_response` returns `"decision": "APPROVED"` with a short `gate_token` bound to that workspace fingerprint.
 
-## Setup (MCP)
+## Supported hosts
 
-Clone the repo and add it to any MCP-compatible host (Cursor, Windsurf, Claude Desktop, Claude Code, or your own agent):
+| Host | Transport | Config / Integration | Adapter Guide |
+| :--- | :--- | :--- | :--- |
+| **ChatGPT** (Codex CLI & Connectors) | `stdio` / `http` | `~/.codex/config.toml` + `POST /mcp` | [adapters/chatgpt](adapters/chatgpt/README.md) |
+| **Claude** (Claude Code & Desktop) | `stdio` | `.mcp.json` + optional `Stop` hook | [adapters/claude](adapters/claude/README.md) |
+| **Antigravity** (IDE, CLI & SDK) | `stdio` / `http` | `.agents/mcp_config.json` / `McpStdioServer` | [adapters/antigravity](adapters/antigravity/README.md) |
+| **GrokBuild** (CLI & IDE) | `stdio` | `~/.grok/config.toml` / `.cursor/mcp.json` | [adapters/grokbuild](adapters/grokbuild/README.md) |
 
-```json
-{
-  "mcpServers": {
-    "truth-gate": {
-      "command": "python3",
-      "args": ["-m", "truth_gate.mcp_server", "--workspace", "/path/to/your/project"],
-      "env": {
-        "PYTHONPATH": "/path/to/truth-gate"
-      }
-    }
-  }
-}
-```
-
-Or install in editable mode:
+Generate ready-to-use config files for any target workspace in one command:
 
 ```bash
-pip install -e . --no-build-isolation
-truth-gate-mcp --workspace /path/to/your/project
+python3 -m truth_gate.cli --workspace /path/to/your/project init claude
+python3 -m truth_gate.cli --workspace /path/to/your/project init chatgpt
+python3 -m truth_gate.cli --workspace /path/to/your/project init antigravity
+python3 -m truth_gate.cli --workspace /path/to/your/project init grokbuild
 ```
 
-Add one rule to your agent instructions (`CLAUDE.md`, `.cursorrules`, `AGENTS.md`, etc.):
+For hosts that connect over Streamable HTTP (such as ChatGPT Connectors or Antigravity `serverUrl`):
 
-> Before sending a final response that claims tests/builds passed, code was changed, or cites local files/symbols/scripts, call `truth_gate_verify_response`. If it returns `BLOCKED`, do not reply yet—run the missing checks or fix the claims until it returns `APPROVED`.
+```bash
+python3 -m truth_gate.mcp_server \
+  --workspace /path/to/your/project \
+  --transport http \
+  --host 127.0.0.1 \
+  --port 8765 \
+  --auth-token "your-secret-token"
+```
 
 ## MCP tools
 

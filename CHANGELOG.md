@@ -5,17 +5,18 @@ All notable changes to **Truth-Gate** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-09
+
+### Added
+- **Multi-Host Adapters (`adapters/` + `truth-gate init <host>`)**: Dedicated configs, rules, and guides for **ChatGPT** (Codex CLI + HTTP Connectors), **Claude** (Claude Code `.mcp.json` + deterministic `Stop` hook + Claude Desktop), **Antigravity** (`.agents/mcp_config.json` + Python SDK), and **GrokBuild** (`~/.grok/config.toml` + `.cursor/mcp.json`).
+- **Streamable HTTP MCP Transport (`--transport http`)**: Pure-stdlib HTTP JSON-RPC 2.0 server at `POST /mcp` + `GET /health` with optional Bearer token auth (`--auth-token`) for ChatGPT Connectors and remote HTTP MCP clients.
+- **Bilingual Documentation**: English `README.md` and Chinese `README.zh-CN.md`.
+
+### Fixed
+- **Diff symbol verification (`diff_consistency`)**: Now parses exact changed line numbers and checks Python AST symbol spans plus changed `+`/`-` diff lines and hunk headers, eliminating false passes from unchanged `-U3` context lines.
+- **Claim extraction (`claim_extractor`)**: Strips fenced code blocks before prose extraction so illustrative code snippets do not trigger false-positive blocks.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added
-- **Core Verification Engine (`TruthGateEngine`)**: Strict-blocking (`STRICT_BLOCK`) gate evaluating candidate agent responses across 4 local truth dimensions and returning structured `APPROVED` (`gate_token`) or `BLOCKED` (`missing_evidence`) verdicts.
-- **Session Evidence Ledger (`EvidenceLedger`)**: Executes verification commands locally, seals exit-code receipts with SHA-256 workspace fingerprints, and automatically invalidates stale receipts (`STALE_RECEIPT`) whenever workspace files change.
-- **Bilingual Claim Extractor (`claim_extractor`)**: Extracts verifiable assertions in both Chinese and English across test/build/lint/typecheck, file/line/symbol references, modification claims, and local environment/dependencies.
-- **4 Local Verifiers**:
-  - `command_receipt`: Validates fresh exit-code-0 command receipts.
-  - `code_reference`: Validates file existence, line range bounds, and Python AST / multi-language symbol definitions.
-  - `diff_consistency`: Validates modification/fix claims against `git status`, `git diff`, and optional `base_ref..HEAD`.
-  - `env_dependency`: Validates `package.json` scripts/dependencies, `pyproject.toml`, `requirements.txt`, `Makefile` targets, `.env`/process env vars, and `PATH` executables.
-- **Zero-Dependency MCP Server (`truth_gate.mcp_server`)**: Pure-stdlib JSON-RPC 2.0 over stdio exposing `truth_gate_run_command`, `truth_gate_verify_response`, `truth_gate_check_references`, `truth_gate_ledger_status`, and `truth_gate_clear_ledger`.
-- **Local CLI (`truth-gate`)**: Subcommands `run`, `verify`, `status`, and `clear` for standalone testing and script integration.
-- **Test Suite**: Unit tests for all 4 dimensions and end-to-end stdio MCP handshake integration tests.
+- Core strict-blocking engine (`TruthGateEngine`), workspace-fingerprinted `EvidenceLedger`, bilingual `claim_extractor`, 4 local verifiers (`command_receipt`, `code_reference`, `diff_consistency`, `env_dependency`), zero-dependency stdio MCP server, and local CLI.
