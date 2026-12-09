@@ -9,15 +9,18 @@ from pathlib import Path
 from typing import Tuple
 
 from ..models import Claim, Finding, FindingStatus, RemediationStep
+from .code_reference import _extract_python_symbols
 
 
 @dataclass
 class GitChangeSnapshot:
     is_git_repo: bool
+    workspace_root: Path | None = None
     modified_files: set[str] = field(default_factory=set)
     added_files: set[str] = field(default_factory=set)
     deleted_files: set[str] = field(default_factory=set)
     diff_by_file: dict[str, str] = field(default_factory=dict)
+    changed_lines_by_file: dict[str, set[int]] = field(default_factory=dict)
 
     @property
     def all_changed_files(self) -> set[str]:
@@ -57,6 +60,75 @@ def _split_diff_by_file(diff_text: str) -> dict[str, str]:
     return {k: "\n".join(v) for k, v in by_file.items()}
 
 
+def _extract_changed_line_numbers(file_diff: str) -> set[int]:
+    """Parse unified diff hunks to return exact modified/added line numbers in the new file."""
+    changed: set[int] = set()
+    new_line = 0
+    in_hunk = False
+    for line in file_diff.splitlines():
+        if line.startswith("@@"):
+            m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+            if m:
+                new_line = int(m.group(1))
+                count = int(m.group(2)) if m.group(2) is not None else 1
+                in_hunk = True
+                if count == 0:
+                    # Pure deletion anchored around new_line
+                    changed.add(max(1, new_line))
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+") and not line.startswith("+++"):
+            changed.add(new_line)
+            new_line += 1
+        elif line.startswith("-") and not line.startswith("---"):
+            changed.add(max(1, new_line))
+        elif line.startswith(" "):
+            new_line += 1
+    return changed
+
+
+def _extract_changed_diff_lines(file_diff: str, is_new_file: bool = False) -> str:
+    """Return only added/removed lines and @@ hunk headers, excluding unchanged context lines."""
+    if is_new_file:
+        return file_diff
+    relevant: list[str] = []
+    for line in file_diff.splitlines():
+        if line.startswith("@@"):
+            parts = line.split("@@", 2)
+            if len(parts) == 3 and parts[2].strip():
+                relevant.append(parts[2])
+        elif line.startswith("+") and not line.startswith("+++"):
+            relevant.append(line[1:])
+        elif line.startswith("-") and not line.startswith("---"):
+            relevant.append(line[1:])
+    return "\n".join(relevant)
+
+
+def _symbol_overlaps_changed_lines(
+    workspace_root: Path | None,
+    target_file: str,
+    symbol: str,
+    changed_lines: set[int],
+) -> bool:
+    """For Python files, verify via AST whether any changed line falls inside the symbol's span."""
+    if not workspace_root or not changed_lines:
+        return False
+    fpath = workspace_root / target_file
+    if fpath.suffix != ".py" or not fpath.is_file():
+        return False
+    try:
+        source = fpath.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    py_symbols = _extract_python_symbols(source)
+    spans = py_symbols.get(symbol) or py_symbols.get(symbol.split(".")[-1]) or []
+    for start, end in spans:
+        if any(start <= ln <= end for ln in changed_lines):
+            return True
+    return False
+
+
 def get_git_change_snapshot(
     workspace_root: Path,
     base_ref: str | None = None,
@@ -64,9 +136,9 @@ def get_git_change_snapshot(
     """Collect working-tree, staged, and optional base_ref..HEAD changes."""
     root = workspace_root.resolve()
     if not (root / ".git").exists():
-        return GitChangeSnapshot(is_git_repo=False)
+        return GitChangeSnapshot(is_git_repo=False, workspace_root=root)
 
-    snap = GitChangeSnapshot(is_git_repo=True)
+    snap = GitChangeSnapshot(is_git_repo=True, workspace_root=root)
 
     # 1. Working tree & index status
     rc, status_out = _run_git(root, ["status", "--porcelain", "-uall"])
@@ -119,6 +191,8 @@ def get_git_change_snapshot(
 
     combined_diff = "\n".join(diff_chunks)
     snap.diff_by_file = _split_diff_by_file(combined_diff)
+    for fname, fdiff in snap.diff_by_file.items():
+        snap.changed_lines_by_file[fname] = _extract_changed_line_numbers(fdiff)
 
     # For untracked new files, include their content as added diff context
     for added in snap.added_files:
@@ -126,7 +200,9 @@ def get_git_change_snapshot(
             fpath = root / added
             if fpath.is_file():
                 try:
-                    snap.diff_by_file[added] = fpath.read_text(encoding="utf-8", errors="replace")
+                    content = fpath.read_text(encoding="utf-8", errors="replace")
+                    snap.diff_by_file[added] = content
+                    snap.changed_lines_by_file[added] = set(range(1, len(content.splitlines()) + 1))
                 except OSError:
                     pass
 
@@ -266,11 +342,20 @@ def verify_diff_consistency(
                 ),
             )
 
-    # Case 3: Symbol-level check inside the file's diff hunks
+    # Case 3: Symbol-level check via Python AST line-span overlap + changed diff lines/hunk headers
     if claim.symbol:
-        file_diff = snapshot.diff_by_file.get(target_file, "")
+        raw_diff = snapshot.diff_by_file.get(target_file, "")
+        is_new = target_file in snapshot.added_files and not raw_diff.startswith("diff --git ")
+        changed_only = _extract_changed_diff_lines(raw_diff, is_new_file=is_new)
         leaf_symbol = claim.symbol.split(".")[-1]
-        if not re.search(rf"\b{re.escape(leaf_symbol)}\b", file_diff):
+        in_changed_diff = bool(re.search(rf"\b{re.escape(leaf_symbol)}\b", changed_only))
+        in_ast_span = _symbol_overlaps_changed_lines(
+            snapshot.workspace_root,
+            target_file,
+            claim.symbol,
+            snapshot.changed_lines_by_file.get(target_file, set()),
+        )
+        if not (in_changed_diff or in_ast_span):
             return (
                 Finding(
                     dimension="diff_consistency",
@@ -278,7 +363,7 @@ def verify_diff_consistency(
                     code="SYMBOL_NOT_IN_DIFF",
                     message=(
                         f"Claimed symbol '{claim.symbol}' in '{target_file}' was {action}, "
-                        f"but '{leaf_symbol}' does not appear in that file's git diff."
+                        f"but '{leaf_symbol}' does not overlap any changed diff lines."
                     ),
                     claim=claim.to_dict(),
                     evidence={"claimed_file": target_file, "claimed_symbol": claim.symbol},

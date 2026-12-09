@@ -7,6 +7,8 @@ from typing import Any
 
 from .models import Claim, ClaimCategory
 
+FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```", re.M)
+
 # Dimension 1: Test / Build / Lint / Typecheck claims
 TEST_CLAIM_PATTERNS = [
     re.compile(r"(?:所有|全部|单元|集成|回归)?测试(?:都|均|已经|已)?(?:全部)?通过", re.I),
@@ -165,7 +167,8 @@ def extract_claims(
             )
         )
 
-    text = candidate_response or ""
+    # Strip fenced code blocks so illustrative snippets don't create false-positive claims
+    text = FENCED_CODE_BLOCK_RE.sub("", candidate_response or "")
     if not text.strip():
         return claims
 
@@ -275,7 +278,6 @@ def extract_claims(
     for pat in (BACKTICK_FILE_RE, SLASH_FILE_RE):
         for m in pat.finditer(text):
             fpath = m.group(1)
-            # Skip URLs
             prefix = text[max(0, m.start() - 8) : m.start()]
             if "://" in prefix:
                 continue
@@ -300,7 +302,6 @@ def extract_claims(
         if not detected_action:
             continue
 
-        # Find files mentioned in this sentence
         sent_files: list[str] = []
         for pat in (FILE_WITH_LINE_RE, BACKTICK_FILE_RE, SLASH_FILE_RE):
             for fm in pat.finditer(sentence):
@@ -308,7 +309,6 @@ def extract_claims(
                 if fp not in sent_files:
                     sent_files.append(fp)
 
-        # Find symbol mentioned in this sentence (if paired with a file)
         sent_symbols: list[str] = []
         for pat in (FILE_DOUBLE_COLON_SYMBOL_RE, FILE_SYMBOL_CN_RE):
             for sm in pat.finditer(sentence):
@@ -329,7 +329,6 @@ def extract_claims(
                     )
                 )
         else:
-            # General modification claim without naming a specific file
             add_claim(
                 Claim(
                     category=ClaimCategory.MODIFICATION,
