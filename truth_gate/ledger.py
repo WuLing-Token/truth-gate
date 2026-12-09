@@ -44,8 +44,6 @@ def compute_workspace_fingerprint(workspace_root: Path) -> str:
         status_out = _run_git(root, ["status", "--porcelain", "-uall"])
         hasher.update(f"STATUS:\n{status_out}\n".encode("utf-8"))
 
-        # Hash actual contents of modified/untracked files so edits within the same
-        # second or identical status letters still invalidate stale receipts.
         for line in status_out.splitlines():
             if len(line) < 4:
                 continue
@@ -67,7 +65,6 @@ def compute_workspace_fingerprint(workspace_root: Path) -> str:
                 hasher.update(f"MISSING:{rel_path}\n".encode("utf-8"))
         return hasher.hexdigest()[:24]
 
-    # Non-git fallback: hash relative paths, sizes, and mtime_ns.
     entries: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
@@ -236,7 +233,6 @@ class EvidenceLedger:
             if cwd
             else self.workspace_root
         )
-        # Prevent escaping outside workspace root
         try:
             exec_cwd.relative_to(self.workspace_root)
         except ValueError as exc:
@@ -244,15 +240,26 @@ class EvidenceLedger:
 
         resolved_category = category or infer_command_category(command)
         started = time.monotonic()
-        proc = subprocess.run(
-            command,
-            shell=True,
-            cwd=str(exec_cwd),
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=str(exec_cwd),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+            )
+            exit_code = proc.returncode
+            stdout_tail = proc.stdout[-1500:] if proc.stdout else ""
+            stderr_tail = proc.stderr[-1500:] if proc.stderr else ""
+        except subprocess.TimeoutExpired as exc:
+            exit_code = 124
+            raw_out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            raw_err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            stdout_tail = raw_out[-1500:]
+            stderr_tail = (raw_err + f"\nCommand timed out after {timeout_seconds}s.").strip()[-1500:]
+
         duration_ms = int((time.monotonic() - started) * 1000)
         fingerprint = self.current_fingerprint()
 
@@ -260,13 +267,13 @@ class EvidenceLedger:
             receipt_id=f"rcpt_{uuid.uuid4().hex[:12]}",
             command=command,
             category=resolved_category,
-            exit_code=proc.returncode,
+            exit_code=exit_code,
             timestamp=time.time(),
             duration_ms=duration_ms,
             workspace_fingerprint=fingerprint,
             cwd=str(exec_cwd.relative_to(self.workspace_root)) if exec_cwd != self.workspace_root else ".",
-            stdout_tail=proc.stdout[-1500:] if proc.stdout else "",
-            stderr_tail=proc.stderr[-1500:] if proc.stderr else "",
+            stdout_tail=stdout_tail,
+            stderr_tail=stderr_tail,
         )
         self._receipts.append(receipt)
         self.save()

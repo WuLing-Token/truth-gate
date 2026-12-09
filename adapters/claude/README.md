@@ -28,13 +28,19 @@ To enforce `truth-gate` even if the model forgets to call `truth_gate_verify_res
         "hooks": [
           {
             "type": "command",
-            "command": "PYTHONPATH=/path/to/truth-gate python3 /path/to/truth-gate/adapters/claude/stop_hook.py --workspace ."
+            "command": "python3 \"/path/to/truth-gate/adapters/claude/stop_hook.py\" --workspace \".\""
           }
         ]
       }
     ]
   }
 }
+```
+
+If installed via `pip install -e .`, you can also invoke the bundled module directly:
+
+```json
+"command": "python3 -m truth_gate.claude_hook --workspace \".\""
 ```
 
 ## Claude Desktop

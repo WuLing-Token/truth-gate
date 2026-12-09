@@ -19,7 +19,7 @@ from typing import Any
 from .engine import TruthGateEngine
 
 SERVER_NAME = "truth-gate"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.2.1"
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS_SPEC: list[dict[str, Any]] = [
@@ -171,6 +171,9 @@ class TruthGateMCPServer:
 
     def handle_request(self, message: dict[str, Any]) -> dict[str, Any] | None:
         """Process a single JSON-RPC 2.0 request and return a response dict (or None for notifications)."""
+        if not isinstance(message, dict):
+            return self._error(None, -32600, "Invalid Request: expected JSON object")
+
         req_id = message.get("id")
         method = message.get("method")
         params = message.get("params") or {}
@@ -202,6 +205,19 @@ class TruthGateMCPServer:
             return None
 
         return self._error(req_id, -32601, f"Method not found: {method}")
+
+    def handle_payload(self, payload: Any) -> dict[str, Any] | list[dict[str, Any]] | None:
+        """Process either a single JSON-RPC object or a JSON-RPC 2.0 batch array."""
+        if isinstance(payload, list):
+            if not payload:
+                return self._error(None, -32600, "Invalid Request: empty batch")
+            responses: list[dict[str, Any]] = []
+            for item in payload:
+                resp = self.handle_request(item)
+                if resp is not None:
+                    responses.append(resp)
+            return responses if responses else None
+        return self.handle_request(payload)
 
     def _handle_tool_call(
         self, req_id: Any, params: dict[str, Any]
@@ -299,14 +315,14 @@ class TruthGateMCPServer:
             if not line:
                 continue
             try:
-                message = json.loads(line)
+                payload = json.loads(line)
             except json.JSONDecodeError as exc:
                 err = self._error(None, -32700, f"Parse error: {exc}")
                 sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
                 continue
 
-            response = self.handle_request(message)
+            response = self.handle_payload(payload)
             if response is not None:
                 sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                 sys.stdout.flush()
@@ -324,9 +340,18 @@ class TruthGateMCPServer:
             def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
                 return
 
-            def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            def _send_cors_headers(self) -> None:
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version",
+                )
+
+            def _send_json(self, status: int, body: Any) -> None:
                 raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
                 self.send_response(status)
+                self._send_cors_headers()
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -338,6 +363,12 @@ class TruthGateMCPServer:
                 header = self.headers.get("Authorization", "")
                 expected = f"Bearer {auth_token}"
                 return hmac.compare_digest(header, expected)
+
+            def do_OPTIONS(self) -> None:  # noqa: N802
+                self.send_response(204)
+                self._send_cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.rstrip("/") == "/health":
@@ -369,14 +400,15 @@ class TruthGateMCPServer:
 
                 raw_body = self.rfile.read(length).decode("utf-8", errors="replace")
                 try:
-                    message = json.loads(raw_body)
+                    payload = json.loads(raw_body)
                 except json.JSONDecodeError as exc:
                     self._send_json(400, mcp_server._error(None, -32700, f"Parse error: {exc}"))
                     return
 
-                response = mcp_server.handle_request(message)
+                response = mcp_server.handle_payload(payload)
                 if response is None:
                     self.send_response(202)
+                    self._send_cors_headers()
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return

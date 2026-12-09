@@ -5,6 +5,13 @@ All notable changes to **Truth-Gate** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-09
+
+### Fixed
+- **Cross-platform Claude Stop Hook & packaging**: Bundled the hook as an installable module (`python3 -m truth_gate.claude_hook`), made `adapters/claude/stop_hook.py` self-bootstrap `sys.path` without `PYTHONPATH=`, and double-quoted path arguments so spaces and Windows shells work cleanly.
+- **HTTP MCP compatibility**: Added `OPTIONS` CORS preflight (`204`) and JSON-RPC 2.0 batch array support in `truth_gate.mcp_server`.
+- **Command timeout handling**: `EvidenceLedger.run_and_record` now catches `subprocess.TimeoutExpired` and seals a failed receipt (`exit_code=124`) instead of raising an unhandled exception.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

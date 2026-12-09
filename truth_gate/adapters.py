@@ -20,6 +20,12 @@ def _toml_escape(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _double_quote_arg(value: str) -> str:
+    """Safely double-quote a path argument for both POSIX shells and Windows CMD/PowerShell."""
+    escaped = value.replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def build_adapter_files(
     host: str,
     workspace_root: str | Path,
@@ -27,7 +33,8 @@ def build_adapter_files(
 ) -> dict[str, str]:
     """Return relative_path -> file_content mapping for the requested host adapter."""
     ws = str(Path(workspace_root).resolve())
-    tg = str(Path(truth_gate_root).resolve()) if truth_gate_root else str(Path(__file__).resolve().parent.parent)
+    tg_path = Path(truth_gate_root).resolve() if truth_gate_root else Path(__file__).resolve().parent.parent
+    tg = str(tg_path)
 
     stdio_entry = {
         "command": "python3",
@@ -37,6 +44,17 @@ def build_adapter_files(
 
     if host == "claude":
         mcp_json = json.dumps({"mcpServers": {"truth-gate": stdio_entry}}, indent=2) + "\n"
+        stop_hook_file = tg_path / "adapters" / "claude" / "stop_hook.py"
+        if stop_hook_file.is_file():
+            # Self-bootstrapping wrapper avoids POSIX-only PYTHONPATH= prefix and quotes spaces safely
+            hook_cmd = (
+                f"python3 {_double_quote_arg(str(stop_hook_file))} "
+                f"--workspace {_double_quote_arg(ws)}"
+            )
+        else:
+            # Installed via pip/wheel: invoke the bundled module directly
+            hook_cmd = f"python3 -m truth_gate.claude_hook --workspace {_double_quote_arg(ws)}"
+
         hooks_json = (
             json.dumps(
                 {
@@ -46,7 +64,7 @@ def build_adapter_files(
                                 "hooks": [
                                     {
                                         "type": "command",
-                                        "command": f"PYTHONPATH={tg} python3 {tg}/adapters/claude/stop_hook.py --workspace {ws}",
+                                        "command": hook_cmd,
                                     }
                                 ]
                             }
