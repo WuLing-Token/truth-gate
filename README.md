@@ -10,6 +10,38 @@ A local verification gate and MCP server for coding agents. It checks claims in 
 
 Pure Python 3.11+ standard library. Zero runtime dependencies.
 
+## Real Benchmark: Before vs. After (60 Scenarios)
+
+| Metric | No Gate (Plain Agent) | Basic Script (`exit_code` / `is_file` / `git status`) | With **`truth-gate`** |
+| :--- | :--- | :--- | :--- |
+| **Hallucination / unverified-claim interception (40 flawed drafts)** | `0.0%` (0/40) | `22.5%` (9/40) | **`87.5%`** (35/40) |
+| **Unverified-claim slip-through rate (lower is better)** | `100.0%` | `77.5%` | **`12.5%`** (-87.5 pts) |
+| ↳ Dim 1: Stale / missing / bypassed test & build claims | `0.0%` (0/10) | `20.0%` (2/10) | **`90.0%`** (9/10) |
+| ↳ Dim 2: Fake paths, traversal, line bounds, AST & binary | `0.0%` (0/10) | `10.0%` (1/10) | **`90.0%`** (9/10) |
+| ↳ Dim 3: False fixed / modified / deleted diff claims | `0.0%` (0/10) | `50.0%` (5/10) | **`80.0%`** (8/10) |
+| ↳ Dim 4: Fake scripts, manifests, `.env` vars & tools | `0.0%` (0/10) | `10.0%` (1/10) | **`90.0%`** (9/10) |
+| **Legitimate reply pass-through (20 valid drafts)** | `100.0%` | `85.0%` (`15.0%` false blocks) | **`100.0%`** (`0.0%` false blocks) |
+| **Extra LLM token cost & local overhead** | `0%` | `0%` | **`0%`** (local avg `29.2 ms`) |
+
+> **Reproducible locally**: `python3 scripts/benchmark.py` runs all 60 scenarios (40 flawed drafts + 20 valid replies) on a real temporary Git repo ([scripts/benchmark.py](scripts/benchmark.py)).  
+> **About the remaining `12.5%` (5/40)**: `truth-gate` intentionally verifies deterministic local evidence rather than guessing semantics, so tautological tests (`assert 1 == 1`), logic bugs inside a genuinely modified function, and vague unquoted prose with no file/command anchor are not blocked (keeping false positives at **`0.0%`**).
+
+<details>
+<summary>Compare with Prompt-only, LLM-as-a-Judge, and CI</summary>
+
+| Dimension | Prompt / Rules Only | LLM-as-a-Judge | CI / Pre-commit | **truth-gate** |
+| :--- | :--- | :--- | :--- | :--- |
+| **When it checks** | Best-effort during generation | Before or after reply | Only after commit / push | **Before every reply** (MCP + optional `Stop` hook) |
+| **Source of truth** | None (relies on obedience) | Another LLM guess | Code execution only | **Local ground truth** (exit codes, SHA-256 hashes, AST, `git diff`, manifests) |
+| **Stale "tests passed" claims** | ❌ Often unverified | ❌ Blind to later edits | ⚠️ Caught only after push | ✅ **Blocks (`STALE_RECEIPT` / `MISSING_RECEIPT`)** + catches `true`/`echo` bypasses |
+| **Fake paths, lines, or symbols** | ❌ Frequent hallucination | ❌ Unreliable without AST | ❌ Does not check prose | ✅ **Filesystem + AST + line/symbol overlap** (ignores comments/strings) |
+| **"Fixed X" without editing X** | ❌ No diff check | ❌ Fooled by context lines | ❌ Doesn't check reply text | ✅ **Cross-checked against `git diff` & AST spans** (incl. staged/deleted) |
+| **Fake scripts, packages, or env vars** | ❌ Invents names freely | ❌ Guesses from memory | ⚠️ Fails only when run | ✅ **Checked against local manifests, `.venv`, `Makefile`, `.env` & `PATH`** |
+| **Verifiable approval proof** | ❌ None | ❌ Subjective score | ⚠️ Commit status only | ✅ **HMAC-signed `gate_token`** bound to reply + workspace state |
+| **Extra cost & dependencies** | Free | Extra tokens + latency | Minutes per run | **0 LLM tokens, local ~29 ms avg, pure Python 3.11+ stdlib** |
+
+</details>
+
 ## What gets checked
 
 1. **Test / build / lint / typecheck receipts**  
