@@ -5,6 +5,21 @@ All notable changes to **Truth-Gate** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-12
+
+### Added
+- **MCP protocol negotiation, `outputSchema`, and Streamable HTTP sessions**: Negotiates `2024-11-05`, `2025-03-26`, and `2025-06-18` (default `2025-06-18`), publishes `outputSchema` on all 5 tools, adds configurable `block_as_error` (`--no-block-as-error` / `TRUTH_GATE_BLOCK_AS_ERROR`), and implements `Mcp-Session-Id` lifecycle with `DELETE /mcp`.
+- **Project configuration, compound receipts, HMAC tokens & session tracking**: Added `.truth_gate.toml` / `pyproject.toml [tool.truth_gate]` support (`TruthGateConfig`, `load_config`), multi-category `CommandReceipt.categories` with word-boundary compound command inference, `max_receipts` pruning, `ignored_paths` & `ignore_file_names`, HMAC-SHA256 `gate_token` issuance & `TruthGateEngine.verify_gate_token`, and automatic `session_base_head` diff tracking.
+- **Multi-language manifests, workspace venv & Makefile verification**: Extended Dimension 4 with PEP 735 `[dependency-groups]`, Poetry groups, `requirements/*.txt`, workspace `.venv`/`venv`/`env` `site-packages` scanning, JS workspaces, `Cargo.toml`, `go.mod`, `Gemfile`, `composer.json`, `pom.xml`/`build.gradle(.kts)`, and multi-target/`.PHONY`/`include` Makefile parsing.
+- **CLI & adapter upgrades**: Added `--version`, `check`, `verify-token`, `serve`, `run --cwd --timeout`, `verify --max-age --explicit-claims`, `status --max-age`, `init --python`, TTY stdin guards, cross-platform quoting, pip-install `PYTHONPATH` omission, UTF-8 JSON output, and per-host `next_steps`.
+
+### Security
+- **Workspace fingerprinting & locking**: Content-hashed workspace fingerprints that invalidate receipts on edits to already-dirty files, automatic `.truth_gate/` self-exclusion, dotfile & path-traversal guards, and cross-platform atomic ledger file locking.
+- **HTTP transport & hook hardening**: Loopback-only default host/Origin/Host DNS-rebinding protections, configurable request body limits, fail-closed `explicit_claims` validation, and Claude Stop hook workspace/transcript safety fixes.
+
+### Fixed
+- **Code reference & diff precision**: Added 2 MiB large-file and `\x00` binary-file guards, recursive Python AST symbol/decorator/field extraction, comment stripping for non-Python files, combined line+symbol overlap checks (`SYMBOL_LINE_MISMATCH`), disabled `@@` hunk-header fallback for existing `.py` files, and added deleted file/symbol verification, non-ASCII/spaced/staged/subdirectory/base-ref git diff support, and trivial/masked command receipt detection.
+
 ## [0.2.1] - 2026-12-09
 
 ### Fixed
