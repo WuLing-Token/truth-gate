@@ -13,8 +13,53 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from .engine import TruthGateEngine
+
+
+def _extract_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") in (None, "text"):
+                txt = block.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    chunks.append(txt.strip())
+        return "\n".join(chunks)
+    return ""
+
+
+def _extract_from_transcript(transcript_path: Path) -> str:
+    if not transcript_path.is_file():
+        return ""
+    try:
+        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+
+    for raw_line in reversed(lines):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+
+        if entry.get("type") == "assistant" and isinstance(entry.get("message"), dict):
+            extracted = _extract_content_text(entry["message"].get("content"))
+            if extracted:
+                return extracted
+        elif entry.get("role") == "assistant":
+            extracted = _extract_content_text(entry.get("content"))
+            if extracted:
+                return extracted
+    return ""
 
 
 def _extract_candidate_text(payload: dict) -> str:
@@ -22,15 +67,15 @@ def _extract_candidate_text(payload: dict) -> str:
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val
+    transcript_path = payload.get("transcript_path")
+    if isinstance(transcript_path, str) and transcript_path.strip():
+        return _extract_from_transcript(Path(transcript_path.strip()))
     return ""
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Truth-Gate Stop hook for Claude Code")
-    parser.add_argument(
-        "--workspace",
-        default=os.environ.get("TRUTH_GATE_WORKSPACE", os.getcwd()),
-    )
+    parser.add_argument("--workspace", default=None)
     args = parser.parse_args(argv)
 
     raw = sys.stdin.read().strip()
@@ -42,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     except json.JSONDecodeError:
         return 0
 
+    if not isinstance(payload, dict):
+        return 0
+
     if payload.get("stop_hook_active"):
         return 0
 
@@ -49,7 +97,12 @@ def main(argv: list[str] | None = None) -> int:
     if not candidate:
         return 0
 
-    workspace = payload.get("cwd") or args.workspace
+    workspace = (
+        args.workspace
+        or payload.get("cwd")
+        or os.environ.get("TRUTH_GATE_WORKSPACE")
+        or os.getcwd()
+    )
     engine = TruthGateEngine(workspace_root=Path(workspace))
     verdict = engine.evaluate(candidate)
 

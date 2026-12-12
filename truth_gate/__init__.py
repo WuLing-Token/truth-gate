@@ -1,6 +1,7 @@
 """Truth-Gate: Strict evidence-based verification gate for AI coding agents."""
 
 from .adapters import SUPPORTED_HOSTS, build_adapter_files, write_adapter_files
+from .config import TruthGateConfig, load_config
 from .engine import TruthGateEngine
 from .ledger import EvidenceLedger
 from .models import (
@@ -17,6 +18,8 @@ from .models import (
 __version__ = "0.2.1"
 
 __all__ = [
+    "TruthGateConfig",
+    "load_config",
     "TruthGateEngine",
     "EvidenceLedger",
     "SUPPORTED_HOSTS",

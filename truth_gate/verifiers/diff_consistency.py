@@ -30,7 +30,7 @@ class GitChangeSnapshot:
 def _run_git(workspace_root: Path, args: list[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.quotepath=false", *args],
             cwd=str(workspace_root),
             capture_output=True,
             text=True,
@@ -42,21 +42,95 @@ def _run_git(workspace_root: Path, args: list[str]) -> tuple[int, str]:
         return 1, ""
 
 
+def _git_toplevel(workspace_root: Path) -> Path | None:
+    rc, out = _run_git(workspace_root, ["rev-parse", "--show-toplevel"])
+    if rc != 0:
+        return None
+    top = out.strip()
+    if not top:
+        return None
+    return Path(top).resolve()
+
+
 def _normalize_rel_path(path_str: str) -> str:
-    return path_str.strip().strip('"').lstrip("./").replace("\\", "/")
+    cleaned = path_str.strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1]
+    cleaned = cleaned.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _strip_diff_header_path(raw_path: str, prefix: str = "") -> str | None:
+    cleaned = raw_path.rstrip("\r\n")
+    if "\t" in cleaned:
+        cleaned = cleaned.split("\t", 1)[0]
+    cleaned = cleaned.strip()
+    if cleaned == "/dev/null":
+        return None
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1]
+    if prefix and cleaned.startswith(prefix):
+        cleaned = cleaned[len(prefix) :]
+    return _normalize_rel_path(cleaned)
+
+
+def _parse_diff_git_header(line: str) -> str | None:
+    m_quoted = re.match(r'^diff --git (?:"a/(.+?)"|a/(.+?)) (?:"b/(.+)"|b/(.+))$', line)
+    if m_quoted:
+        b_path = m_quoted.group(3) or m_quoted.group(4)
+        if b_path:
+            return _normalize_rel_path(b_path)
+
+    rest = line[len("diff --git ") :]
+    if rest.startswith("a/") and (len(rest) - 1) % 2 == 0:
+        mid = (len(rest) - 1) // 2
+        if rest[mid : mid + 3] == " b/" and rest[2:mid] == rest[mid + 3 :]:
+            return _normalize_rel_path(rest[mid + 3 :])
+
+    m = re.match(r"^diff --git a/(.+?) b/(.+)$", line)
+    if m:
+        return _normalize_rel_path(m.group(2))
+    return None
 
 
 def _split_diff_by_file(diff_text: str) -> dict[str, str]:
     by_file: dict[str, list[str]] = {}
-    current_file: str | None = None
+    sections: list[list[str]] = []
+    current_lines: list[str] | None = None
+
     for line in diff_text.splitlines():
         if line.startswith("diff --git "):
-            m = re.match(r"diff --git a/(.+?) b/(.+)", line)
-            current_file = _normalize_rel_path(m.group(2)) if m else None
-            if current_file:
-                by_file.setdefault(current_file, []).append(line)
-        elif current_file is not None:
-            by_file[current_file].append(line)
+            if current_lines is not None:
+                sections.append(current_lines)
+            current_lines = [line]
+        elif current_lines is not None:
+            current_lines.append(line)
+
+    if current_lines is not None:
+        sections.append(current_lines)
+
+    for sec in sections:
+        fallback_path = _parse_diff_git_header(sec[0])
+        rename_to_path: str | None = None
+        plus_path: str | None = None
+        minus_path: str | None = None
+
+        for line in sec[1:]:
+            if line.startswith("@@"):
+                break
+            if line.startswith("rename to "):
+                rename_to_path = _strip_diff_header_path(line[len("rename to ") :])
+            elif line.startswith("+++ "):
+                plus_path = _strip_diff_header_path(line[4:], prefix="b/")
+            elif line.startswith("--- "):
+                minus_path = _strip_diff_header_path(line[4:], prefix="a/")
+
+        final_path = rename_to_path or plus_path or minus_path or fallback_path
+        if final_path:
+            by_file.setdefault(final_path, []).extend(sec)
+
     return {k: "\n".join(v) for k, v in by_file.items()}
 
 
@@ -88,21 +162,35 @@ def _extract_changed_line_numbers(file_diff: str) -> set[int]:
     return changed
 
 
-def _extract_changed_diff_lines(file_diff: str, is_new_file: bool = False) -> str:
-    """Return only added/removed lines and @@ hunk headers, excluding unchanged context lines."""
+def _extract_changed_diff_lines(
+    file_diff: str,
+    is_new_file: bool = False,
+    include_hunk_headers: bool = True,
+) -> str:
+    """Return only added/removed lines and optional @@ hunk headers, excluding unchanged context."""
     if is_new_file:
         return file_diff
     relevant: list[str] = []
     for line in file_diff.splitlines():
         if line.startswith("@@"):
-            parts = line.split("@@", 2)
-            if len(parts) == 3 and parts[2].strip():
-                relevant.append(parts[2])
+            if include_hunk_headers:
+                parts = line.split("@@", 2)
+                if len(parts) == 3 and parts[2].strip():
+                    relevant.append(parts[2])
         elif line.startswith("+") and not line.startswith("+++"):
             relevant.append(line[1:])
         elif line.startswith("-") and not line.startswith("---"):
             relevant.append(line[1:])
     return "\n".join(relevant)
+
+
+def _extract_removed_diff_lines(file_diff: str) -> str:
+    """Return only removed lines from a unified diff."""
+    removed: list[str] = []
+    for line in file_diff.splitlines():
+        if line.startswith("-") and not line.startswith("---"):
+            removed.append(line[1:])
+    return "\n".join(removed)
 
 
 def _symbol_overlaps_changed_lines(
@@ -132,67 +220,147 @@ def _symbol_overlaps_changed_lines(
 def get_git_change_snapshot(
     workspace_root: Path,
     base_ref: str | None = None,
+    ignored_paths: tuple[str, ...] = (),
 ) -> GitChangeSnapshot:
-    """Collect working-tree, staged, and optional base_ref..HEAD changes."""
+    """Collect working-tree, staged, and optional base_ref changes."""
+    import fnmatch
+
     root = workspace_root.resolve()
-    if not (root / ".git").exists():
+    git_root = _git_toplevel(root)
+    if git_root is None:
         return GitChangeSnapshot(is_git_repo=False, workspace_root=root)
 
     snap = GitChangeSnapshot(is_git_repo=True, workspace_root=root)
 
-    # 1. Working tree & index status
-    rc, status_out = _run_git(root, ["status", "--porcelain", "-uall"])
-    if rc == 0:
-        for line in status_out.splitlines():
-            if len(line) < 4:
-                continue
-            xy = line[:2]
-            raw_path = line[3:].strip()
-            if " -> " in raw_path:
-                raw_path = raw_path.split(" -> ", 1)[1]
-            norm = _normalize_rel_path(raw_path)
-            if norm.startswith(".truth_gate/"):
-                continue
-            if xy == "??" or "A" in xy:
-                snap.added_files.add(norm)
-            elif "D" in xy:
-                snap.deleted_files.add(norm)
-            else:
-                snap.modified_files.add(norm)
+    try:
+        rel_ws = root.relative_to(git_root).as_posix()
+        ws_prefix = "" if rel_ws in ("", ".") else rel_ws.rstrip("/") + "/"
+    except ValueError:
+        ws_prefix = ""
 
-    # 2. Diff contents (unstaged + staged)
+    norm_ignored = tuple(_normalize_rel_path(p).rstrip("/") for p in ignored_paths if p)
+
+    def _to_workspace_rel(repo_path: str) -> str | None:
+        norm = _normalize_rel_path(repo_path)
+        if not norm:
+            return None
+        if ws_prefix:
+            if not norm.startswith(ws_prefix):
+                return None
+            norm = norm[len(ws_prefix) :]
+        norm = norm.rstrip("/")
+        if not norm or norm == ".truth_gate" or norm.startswith(".truth_gate/"):
+            return None
+        for pat in norm_ignored:
+            if not pat:
+                continue
+            if norm == pat or norm.startswith(pat + "/"):
+                return None
+            if any(ch in pat for ch in "*?[") and fnmatch.fnmatch(norm, pat):
+                return None
+        return norm
+
+    # 1. Working tree & index status (NUL-delimited with unquoted UTF-8 paths)
+    rc, status_out = _run_git(root, ["status", "--porcelain", "-z", "-uall", "--", "."])
+    if rc == 0:
+        tokens = status_out.split("\x00")
+        i = 0
+        while i < len(tokens):
+            entry = tokens[i]
+            i += 1
+            if not entry or len(entry) < 4:
+                continue
+            xy = entry[:2]
+            raw_path = entry[3:]
+            orig_path = ""
+            if ("R" in xy or "C" in xy) and i < len(tokens):
+                orig_path = tokens[i]
+                i += 1
+
+            norm = _to_workspace_rel(raw_path)
+            if xy == "AD":
+                continue
+            if "R" in xy:
+                if orig_path:
+                    orig_norm = _to_workspace_rel(orig_path)
+                    if orig_norm:
+                        snap.deleted_files.add(orig_norm)
+                if "D" not in xy and norm:
+                    snap.added_files.add(norm)
+            elif xy == "??" or "A" in xy or "C" in xy:
+                if norm:
+                    snap.added_files.add(norm)
+            elif "D" in xy:
+                if norm:
+                    snap.deleted_files.add(norm)
+            else:
+                if norm:
+                    snap.modified_files.add(norm)
+
+    # 2. Diff contents in consistent working-tree line coordinates
+    head_rc, _ = _run_git(root, ["rev-parse", "--verify", "HEAD"])
+    has_head = head_rc == 0
+
     diff_chunks: list[str] = []
-    for diff_args in (["diff", "-U3"], ["diff", "--cached", "-U3"]):
-        drc, dout = _run_git(root, diff_args)
+    if base_ref:
+        ns_rc, ns_out = _run_git(
+            root, ["diff", "--name-status", "-z", base_ref, "--", "."]
+        )
+        if ns_rc == 0:
+            tokens = ns_out.split("\x00")
+            i = 0
+            while i < len(tokens):
+                code = tokens[i]
+                i += 1
+                if not code:
+                    continue
+                if code.startswith(("R", "C")):
+                    if i + 1 >= len(tokens):
+                        break
+                    old_p = tokens[i]
+                    new_p = tokens[i + 1]
+                    i += 2
+                    new_norm = _to_workspace_rel(new_p)
+                    if new_norm:
+                        snap.added_files.add(new_norm)
+                    if code.startswith("R"):
+                        old_norm = _to_workspace_rel(old_p)
+                        if old_norm:
+                            snap.deleted_files.add(old_norm)
+                else:
+                    if i >= len(tokens):
+                        break
+                    p = tokens[i]
+                    i += 1
+                    norm = _to_workspace_rel(p)
+                    if not norm:
+                        continue
+                    if code.startswith("A"):
+                        snap.added_files.add(norm)
+                    elif code.startswith("D"):
+                        snap.deleted_files.add(norm)
+                    else:
+                        snap.modified_files.add(norm)
+
+        drc, dout = _run_git(root, ["diff", "-U3", base_ref, "--", "."])
         if drc == 0 and dout.strip():
             diff_chunks.append(dout)
-
-    # 3. Optional base_ref comparison (e.g., HEAD~1 when changes were just committed)
-    if base_ref:
-        ns_rc, ns_out = _run_git(root, ["diff", "--name-status", f"{base_ref}..HEAD"])
-        if ns_rc == 0:
-            for line in ns_out.splitlines():
-                parts = line.split("\t")
-                if len(parts) < 2:
-                    continue
-                code = parts[0]
-                norm = _normalize_rel_path(parts[-1])
-                if norm.startswith(".truth_gate/"):
-                    continue
-                if code.startswith("A"):
-                    snap.added_files.add(norm)
-                elif code.startswith("D"):
-                    snap.deleted_files.add(norm)
-                else:
-                    snap.modified_files.add(norm)
-        drc, dout = _run_git(root, ["diff", "-U3", f"{base_ref}..HEAD"])
+    elif has_head:
+        drc, dout = _run_git(root, ["diff", "-U3", "HEAD", "--", "."])
+        if drc == 0 and dout.strip():
+            diff_chunks.append(dout)
+    else:
+        drc, dout = _run_git(root, ["diff", "--cached", "-U3", "--", "."])
         if drc == 0 and dout.strip():
             diff_chunks.append(dout)
 
     combined_diff = "\n".join(diff_chunks)
-    snap.diff_by_file = _split_diff_by_file(combined_diff)
-    for fname, fdiff in snap.diff_by_file.items():
-        snap.changed_lines_by_file[fname] = _extract_changed_line_numbers(fdiff)
+    raw_by_file = _split_diff_by_file(combined_diff)
+    for repo_fname, fdiff in raw_by_file.items():
+        ws_fname = _to_workspace_rel(repo_fname)
+        if ws_fname:
+            snap.diff_by_file[ws_fname] = fdiff
+            snap.changed_lines_by_file[ws_fname] = _extract_changed_line_numbers(fdiff)
 
     # For untracked new files, include their content as added diff context
     for added in snap.added_files:
@@ -202,7 +370,9 @@ def get_git_change_snapshot(
                 try:
                     content = fpath.read_text(encoding="utf-8", errors="replace")
                     snap.diff_by_file[added] = content
-                    snap.changed_lines_by_file[added] = set(range(1, len(content.splitlines()) + 1))
+                    snap.changed_lines_by_file[added] = set(
+                        range(1, len(content.splitlines()) + 1)
+                    )
                 except OSError:
                     pass
 
@@ -277,7 +447,36 @@ def verify_diff_consistency(
     action = (claim.action or "modified").lower()
 
     if action == "deleted":
-        if target_file not in snapshot.deleted_files:
+        if claim.symbol:
+            if target_file not in snapshot.all_changed_files:
+                return (
+                    Finding(
+                        dimension="diff_consistency",
+                        status=FindingStatus.FAIL,
+                        code="UNMODIFIED_FILE",
+                        message=(
+                            f"Claimed symbol '{claim.symbol}' in '{target_file}' was deleted, "
+                            f"but git diff shows '{target_file}' is untouched."
+                        ),
+                        claim=claim.to_dict(),
+                        evidence={
+                            "claimed_file": target_file,
+                            "claimed_symbol": claim.symbol,
+                            "actual_changed_files": sorted(snapshot.all_changed_files),
+                        },
+                    ),
+                    RemediationStep(
+                        code="UNMODIFIED_FILE",
+                        dimension="diff_consistency",
+                        action=(
+                            f"Actually delete '{claim.symbol}' in '{target_file}' (or pass base_ref if committed) "
+                            f"before claiming it was deleted."
+                        ),
+                        suggested_tool="truth_gate_ledger_status",
+                        suggested_args={},
+                    ),
+                )
+        elif target_file not in snapshot.deleted_files:
             return (
                 Finding(
                     dimension="diff_consistency",
@@ -346,16 +545,32 @@ def verify_diff_consistency(
     if claim.symbol:
         raw_diff = snapshot.diff_by_file.get(target_file, "")
         is_new = target_file in snapshot.added_files and not raw_diff.startswith("diff --git ")
-        changed_only = _extract_changed_diff_lines(raw_diff, is_new_file=is_new)
         leaf_symbol = claim.symbol.split(".")[-1]
-        in_changed_diff = bool(re.search(rf"\b{re.escape(leaf_symbol)}\b", changed_only))
-        in_ast_span = _symbol_overlaps_changed_lines(
-            snapshot.workspace_root,
-            target_file,
-            claim.symbol,
-            snapshot.changed_lines_by_file.get(target_file, set()),
-        )
-        if not (in_changed_diff or in_ast_span):
+        sym_pattern = rf"\b{re.escape(leaf_symbol)}\b"
+        if action == "deleted":
+            removed_only = _extract_removed_diff_lines(raw_diff)
+            symbol_in_diff = bool(re.search(sym_pattern, removed_only))
+        else:
+            use_hunk_headers = not (
+                target_file.endswith(".py")
+                and snapshot.workspace_root is not None
+                and (snapshot.workspace_root / target_file).is_file()
+            )
+            changed_only = _extract_changed_diff_lines(
+                raw_diff,
+                is_new_file=is_new,
+                include_hunk_headers=use_hunk_headers,
+            )
+            in_changed_diff = bool(re.search(sym_pattern, changed_only))
+            in_ast_span = _symbol_overlaps_changed_lines(
+                snapshot.workspace_root,
+                target_file,
+                claim.symbol,
+                snapshot.changed_lines_by_file.get(target_file, set()),
+            )
+            symbol_in_diff = in_changed_diff or in_ast_span
+
+        if not symbol_in_diff:
             return (
                 Finding(
                     dimension="diff_consistency",

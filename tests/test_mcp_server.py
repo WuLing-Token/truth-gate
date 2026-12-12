@@ -129,11 +129,87 @@ class TestTruthGateMCPServer(unittest.TestCase):
             sc2 = approved["result"]["structuredContent"]
             self.assertEqual(sc2["decision"], "APPROVED")
             self.assertTrue(sc2["gate_token"].startswith("tg_ok_"))
+
+            # 7. Malformed params / arguments / null integer args return -32602 without crashing stdio
+            bad_params = rpc({"jsonrpc": "2.0", "id": 6, "method": "initialize", "params": [1]})
+            self.assertEqual(bad_params["error"]["code"], -32602)
+
+            bad_args = rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {"name": "truth_gate_run_command", "arguments": [1]},
+                }
+            )
+            self.assertEqual(bad_args["error"]["code"], -32602)
+
+            null_timeout = rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "truth_gate_run_command",
+                        "arguments": {"command": "python3 -c 'print(1)'", "timeout_seconds": None},
+                    },
+                }
+            )
+            self.assertFalse(null_timeout["result"]["isError"])
+
+            ping_after = rpc({"jsonrpc": "2.0", "id": 9, "method": "ping"})
+            self.assertEqual(ping_after["result"], {})
         finally:
             proc.stdin.close()
             proc.stdout.close()
             proc.stderr.close()
             proc.wait(timeout=5)
+
+    def test_p2_12_protocol_negotiation_output_schema_and_block_as_error_flag(self) -> None:
+        from truth_gate.mcp_server import DEFAULT_PROTOCOL_VERSION, TruthGateMCPServer
+
+        srv = TruthGateMCPServer(self.workspace, block_as_error=False)
+
+        init_supported = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            }
+        )
+        self.assertEqual(init_supported["result"]["protocolVersion"], "2025-06-18")
+
+        init_unknown = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {"protocolVersion": "1999-01-01"},
+            }
+        )
+        self.assertEqual(init_unknown["result"]["protocolVersion"], DEFAULT_PROTOCOL_VERSION)
+
+        tools_resp = srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
+        tools = tools_resp["result"]["tools"]
+        self.assertEqual(len(tools), 5)
+        for tool in tools:
+            self.assertIn("outputSchema", tool)
+            self.assertEqual(tool["outputSchema"]["type"], "object")
+
+        blocked = srv.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "truth_gate_verify_response",
+                    "arguments": {"candidate_response": "All tests passed."},
+                },
+            }
+        )
+        self.assertFalse(blocked["result"]["isError"])
+        self.assertEqual(blocked["result"]["structuredContent"]["decision"], "BLOCKED")
 
 
 if __name__ == "__main__":

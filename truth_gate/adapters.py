@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -22,38 +25,66 @@ def _toml_escape(value: str) -> str:
 
 def _double_quote_arg(value: str) -> str:
     """Safely double-quote a path argument for both POSIX shells and Windows CMD/PowerShell."""
-    escaped = value.replace('"', '\\"')
+    if os.name == "nt":
+        escaped = re.sub(r'(\\*)"', r'\1\1\\"', value)
+        escaped = re.sub(r'(\\+)$', r'\1\1', escaped)
+        return f'"{escaped}"'
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
     return f'"{escaped}"'
+
+
+def _resolve_python_executable(python_executable: str | None) -> str:
+    if python_executable == "auto":
+        return sys.executable
+    if python_executable:
+        return python_executable
+    return "python" if os.name == "nt" else "python3"
 
 
 def build_adapter_files(
     host: str,
     workspace_root: str | Path,
     truth_gate_root: str | Path | None = None,
+    python_executable: str | None = None,
 ) -> dict[str, str]:
     """Return relative_path -> file_content mapping for the requested host adapter."""
     ws = str(Path(workspace_root).resolve())
-    tg_path = Path(truth_gate_root).resolve() if truth_gate_root else Path(__file__).resolve().parent.parent
+    tg_path = (
+        Path(truth_gate_root).resolve()
+        if truth_gate_root
+        else Path(__file__).resolve().parent.parent
+    )
     tg = str(tg_path)
 
-    stdio_entry = {
-        "command": "python3",
+    py_cmd = _resolve_python_executable(python_executable)
+    py_hook_prefix = _double_quote_arg(py_cmd) if any(ch.isspace() for ch in py_cmd) else py_cmd
+
+    stop_hook_file = tg_path / "adapters" / "claude" / "stop_hook.py"
+    is_repo_checkout = stop_hook_file.is_file()
+
+    stdio_entry: dict[str, Any] = {
+        "command": py_cmd,
         "args": ["-m", "truth_gate.mcp_server", "--workspace", ws],
-        "env": {"PYTHONPATH": tg},
     }
+    if is_repo_checkout:
+        stdio_entry["env"] = {"PYTHONPATH": tg}
 
     if host == "claude":
-        mcp_json = json.dumps({"mcpServers": {"truth-gate": stdio_entry}}, indent=2) + "\n"
-        stop_hook_file = tg_path / "adapters" / "claude" / "stop_hook.py"
-        if stop_hook_file.is_file():
+        mcp_json = json.dumps({"mcpServers": {"truth-gate": stdio_entry}}, ensure_ascii=False, indent=2) + "\n"
+        if is_repo_checkout:
             # Self-bootstrapping wrapper avoids POSIX-only PYTHONPATH= prefix and quotes spaces safely
             hook_cmd = (
-                f"python3 {_double_quote_arg(str(stop_hook_file))} "
+                f"{py_hook_prefix} {_double_quote_arg(str(stop_hook_file))} "
                 f"--workspace {_double_quote_arg(ws)}"
             )
         else:
             # Installed via pip/wheel: invoke the bundled module directly
-            hook_cmd = f"python3 -m truth_gate.claude_hook --workspace {_double_quote_arg(ws)}"
+            hook_cmd = f"{py_hook_prefix} -m truth_gate.claude_hook --workspace {_double_quote_arg(ws)}"
 
         hooks_json = (
             json.dumps(
@@ -71,6 +102,7 @@ def build_adapter_files(
                         ]
                     }
                 },
+                ensure_ascii=False,
                 indent=2,
             )
             + "\n"
@@ -82,37 +114,45 @@ def build_adapter_files(
         }
 
     if host == "antigravity":
-        mcp_cfg = json.dumps({"mcpServers": {"truth-gate": stdio_entry}}, indent=2) + "\n"
+        mcp_cfg = json.dumps({"mcpServers": {"truth-gate": stdio_entry}}, ensure_ascii=False, indent=2) + "\n"
         return {
             ".agents/mcp_config.json": mcp_cfg,
             ".agents/truth-gate-rule.md": "# Truth-Gate Rule (Antigravity)\n\n" + AGENT_RULE_TEXT,
         }
 
     if host == "grokbuild":
-        toml_cfg = (
-            "# Append to ~/.grok/config.toml (GrokBuild CLI)\n"
-            "[mcp_servers.truth-gate]\n"
-            'command = "python3"\n'
-            f'args = ["-m", "truth_gate.mcp_server", "--workspace", "{_toml_escape(ws)}"]\n'
-            f'env = {{ PYTHONPATH = "{_toml_escape(tg)}" }}\n'
-            "enabled = true\n"
-            "startup_timeout_sec = 30\n"
-            "tool_timeout_sec = 120\n"
+        toml_lines = [
+            "# Append to ~/.grok/config.toml (GrokBuild CLI)",
+            "[mcp_servers.truth-gate]",
+            f'command = "{_toml_escape(py_cmd)}"',
+            f'args = ["-m", "truth_gate.mcp_server", "--workspace", "{_toml_escape(ws)}"]',
+        ]
+        if is_repo_checkout:
+            toml_lines.append(f'env = {{ PYTHONPATH = "{_toml_escape(tg)}" }}')
+        toml_lines.extend(
+            [
+                "enabled = true",
+                "startup_timeout_sec = 30",
+                "tool_timeout_sec = 120",
+            ]
         )
-        ide_mcp = json.dumps({"mcpServers": {"truth-gate": stdio_entry}}, indent=2) + "\n"
+        toml_cfg = "\n".join(toml_lines) + "\n"
+        ide_mcp = json.dumps({"mcpServers": {"truth-gate": stdio_entry}}, ensure_ascii=False, indent=2) + "\n"
         return {
             ".grok/truth-gate.config.toml": toml_cfg,
             ".cursor/mcp.json": ide_mcp,
         }
 
     if host == "chatgpt":
-        codex_toml = (
-            "# Append to ~/.codex/config.toml (ChatGPT / Codex CLI)\n"
-            "[mcp_servers.truth-gate]\n"
-            'command = "python3"\n'
-            f'args = ["-m", "truth_gate.mcp_server", "--workspace", "{_toml_escape(ws)}"]\n'
-            f'env = {{ PYTHONPATH = "{_toml_escape(tg)}" }}\n'
-        )
+        toml_lines = [
+            "# Append to ~/.codex/config.toml (ChatGPT / Codex CLI)",
+            "[mcp_servers.truth-gate]",
+            f'command = "{_toml_escape(py_cmd)}"',
+            f'args = ["-m", "truth_gate.mcp_server", "--workspace", "{_toml_escape(ws)}"]',
+        ]
+        if is_repo_checkout:
+            toml_lines.append(f'env = {{ PYTHONPATH = "{_toml_escape(tg)}" }}')
+        codex_toml = "\n".join(toml_lines) + "\n"
         agents_md = "# Truth-Gate Rule (append to AGENTS.md)\n\n" + AGENT_RULE_TEXT
         return {
             ".codex/truth-gate.config.toml": codex_toml,
@@ -127,6 +167,7 @@ def write_adapter_files(
     workspace_root: str | Path,
     truth_gate_root: str | Path | None = None,
     overwrite: bool = False,
+    python_executable: str | None = None,
 ) -> dict[str, Any]:
     """Write host adapter config files into workspace_root."""
     root = Path(workspace_root).resolve()
@@ -135,7 +176,12 @@ def write_adapter_files(
     skipped: list[str] = []
 
     for h in targets:
-        files = build_adapter_files(h, root, truth_gate_root=truth_gate_root)
+        files = build_adapter_files(
+            h,
+            root,
+            truth_gate_root=truth_gate_root,
+            python_executable=python_executable,
+        )
         for rel_path, content in files.items():
             dest = root / rel_path
             if dest.exists() and not overwrite:
@@ -145,9 +191,30 @@ def write_adapter_files(
             dest.write_text(content, encoding="utf-8")
             written.append(rel_path)
 
+    next_steps = [
+        "Add '.truth_gate/' to your project's .gitignore so verification receipts stay untracked."
+    ]
+    if "claude" in targets:
+        next_steps.append(
+            "Claude: merge '.claude/truth-gate-hooks.json' into '.claude/settings.json' to enforce the Stop hook."
+        )
+    if "chatgpt" in targets:
+        next_steps.append(
+            "ChatGPT/Codex: append '.codex/truth-gate.config.toml' to ~/.codex/config.toml and '.codex/truth-gate-AGENTS.md' to AGENTS.md."
+        )
+    if "grokbuild" in targets:
+        next_steps.append(
+            "GrokBuild: append '.grok/truth-gate.config.toml' to ~/.grok/config.toml (IDE sessions use '.cursor/mcp.json')."
+        )
+    if "antigravity" in targets:
+        next_steps.append(
+            "Antigravity: '.agents/mcp_config.json' and '.agents/truth-gate-rule.md' are ready in your workspace."
+        )
+
     return {
         "host": host,
         "workspace_root": str(root),
         "written": written,
         "skipped": skipped,
+        "next_steps": next_steps,
     }

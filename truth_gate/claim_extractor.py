@@ -7,8 +7,6 @@ from typing import Any
 
 from .models import Claim, ClaimCategory
 
-FENCED_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```", re.M)
-
 # Dimension 1: Test / Build / Lint / Typecheck claims
 TEST_CLAIM_PATTERNS = [
     re.compile(r"(?:所有|全部|单元|集成|回归)?测试(?:都|均|已经|已)?(?:全部)?通过", re.I),
@@ -34,17 +32,81 @@ TYPECHECK_CLAIM_PATTERNS = [
     re.compile(r"\b(?:type\s*check|typecheck|mypy|pyright|tsc)\s+(?:passed|clean|succeeded|has\s+no\s+errors?)\b", re.I),
 ]
 
-# Negation guard: avoid triggering test-pass claims on statements like "tests have not passed" or "测试未通过"
+# Negation & non-assertive context guards
+CLAUSE_DELIM_RE = re.compile(r"[\n。！？!?;；,，]")
+
 NEGATION_PREFIX_RE = re.compile(
-    r"(?:未|没有|没|尚未|未能|暂未|not|haven't|hasn't|didn't|failed\s+to|failing|fail)\s*$",
+    r"(?:"
+    r"\b(?:no|not|never|haven't|hasn't|hadn't|didn't|don't|doesn't|won't|wouldn't|can't|cannot|couldn't|without|failed\s+to|failing\s+to?|fail(?:s|ed)?\s+to)"
+    r"(?:\s+(?:been|be|yet|all|still|actually|successfully))*"
+    r"|"
+    r"(?:未|没有|没|尚未|未能|暂未|并未|并非|不是|不曾|无法|不能)(?:成功|完全|全部)?"
+    r")\s*$",
+    re.I,
+)
+
+NON_ASSERTIVE_PREFIX_RE = re.compile(
+    r"(?:"
+    r"\b(?:if|whether|unless|until|when|once|before|ensure(?:\s+that)?|make\s+sure(?:\s+that)?|"
+    r"verify\s+(?:that|if)|check\s+(?:that|if)|please|"
+    r"should(?:\s+be)?|must(?:\s+be)?|needs?\s+to(?:\s+be)?|have\s+to(?:\s+be)?|has\s+to(?:\s+be)?|"
+    r"will(?:\s+be)?|would(?:\s+be)?|could(?:\s+be)?|can(?:\s+be)?|may(?:\s+be)?|might(?:\s+be)?|"
+    r"to\s+be|going\s+to(?:\s+be)?|plan(?:ning)?\s+to|want\s+to|try(?:ing)?\s+to)"
+    r"|"
+    r"(?:如果|若|倘若|只要|除非|直到|请先|请|需要|需|应该|应当|必须|务必|确保|计划|准备|打算|建议|可以|将会|将|待|是否|能否)"
+    r")\s*$",
     re.I,
 )
 
 # Dimension 2: File paths, line numbers, and symbol references
 KNOWN_EXTS = (
     r"py|js|jsx|ts|tsx|mjs|cjs|json|yaml|yml|toml|md|txt|sh|bash|zsh|"
-    r"go|rs|java|kt|c|cc|cpp|h|hpp|cs|rb|php|sql|html|css|scss|vue|svelte|ini|cfg|env"
+    r"go|rs|java|kt|kts|gradle|c|cc|cpp|h|hpp|cs|rb|php|sql|html|xml|svg|"
+    r"css|scss|vue|svelte|ini|cfg|env|mk|lock|"
+    r"bin|dat|wasm|png|jpg|jpeg|gif|webp|ico|pdf|zip|tar|gz"
 )
+
+FILENAME_LIKE_RE = re.compile(rf"^[\w.-]+\.(?:{KNOWN_EXTS})$", re.I)
+
+NON_FILE_TECH_NAMES = {
+    "node.js",
+    "next.js",
+    "nuxt.js",
+    "vue.js",
+    "react.js",
+    "express.js",
+    "nest.js",
+    "three.js",
+    "d3.js",
+    "chart.js",
+    "svelte.js",
+    "solid.js",
+    "alpine.js",
+    "ember.js",
+    "meteor.js",
+    "electron.js",
+    "deno.js",
+    "bun.js",
+    "bun.sh",
+    "asp.net",
+    "socket.io",
+    "vite.js",
+    "webpack.js",
+    "rollup.js",
+    "esbuild.js",
+    "lodash.js",
+    "moment.js",
+    "day.js",
+    "rx.js",
+    "pdf.js",
+    "video.js",
+    "highlight.js",
+    "prism.js",
+    "marked.js",
+    "reveal.js",
+    "ethers.js",
+    "web3.js",
+}
 
 # Matches paths like src/app.py:42-50 or ./truth_gate/engine.py:12
 FILE_WITH_LINE_RE = re.compile(
@@ -71,16 +133,20 @@ SLASH_FILE_RE = re.compile(
 )
 
 # Matches symbol references attached to a file, e.g.:
-# `src/app.py` 中的 `verify_token` / `verify_token` in `src/app.py` / src/app.py::verify_token
+# `src/app.py` 中的 `verify_token` / `src/auth.py:2-3` 中的 `AuthService.verify_token`
+# `verify_token` in `src/app.py` / src/app.py::verify_token
 FILE_SYMBOL_CN_RE = re.compile(
-    rf"`?((?:\.?\.?/)?(?:[\w.-]+/)*[\w.-]+\.(?:{KNOWN_EXTS}))`?\s*(?:中|里)?(?:的)?(?:函数|方法|类|变量|常量|符号)?\s*`([A-Za-z_][\w.]*)`"
+    rf"`?((?:\.?\.?/)?(?:[\w.-]+/)*[\w.-]+\.(?:{KNOWN_EXTS}))(?::(\d+)(?:-(\d+))?)?`?\s*"
+    rf"(?:中|里|的|函数|方法|类|变量|常量|符号|接口|结构体)[中里的函数方法类变量常量符号接口结构体\s]*"
+    rf"`([A-Za-z_][\w.]*)`"
 )
 FILE_SYMBOL_EN_RE = re.compile(
-    rf"(?:function|method|class|symbol|def)?\s*`([A-Za-z_][\w.]*)`\s+(?:in|inside|from|of)\s+`?((?:\.?\.?/)?(?:[\w.-]+/)*[\w.-]+\.(?:{KNOWN_EXTS}))`?",
+    rf"(?:function|method|class|symbol|def)?\s*`([A-Za-z_][\w.]*)`\s+(?:in|inside|from|of)\s+"
+    rf"`?((?:\.?\.?/)?(?:[\w.-]+/)*[\w.-]+\.(?:{KNOWN_EXTS}))(?::(\d+)(?:-(\d+))?)?`?",
     re.I,
 )
 FILE_DOUBLE_COLON_SYMBOL_RE = re.compile(
-    rf"(?<![\w/:.-])((?:\.?\.?/)?(?:[\w.-]+/)*[\w.-]+\.(?:{KNOWN_EXTS}))::([A-Za-z_][\w.]*)"
+    rf"(?<![\w/:.-])((?:\.?\.?/)?(?:[\w.-]+/)*[\w.-]+\.(?:{KNOWN_EXTS}))(?::(\d+)(?:-(\d+))?)?::([A-Za-z_][\w.]*)"
 )
 
 # Dimension 3: Modification / fix claims
@@ -92,8 +158,86 @@ MOD_ACTION_PATTERNS = [
 ]
 
 # Dimension 4: Local environment, scripts & dependencies
-NPM_SCRIPT_RE = re.compile(r"(?:npm\s+run|pnpm\s+run|pnpm|yarn)\s+([A-Za-z0-9_:-]+)")
-MAKE_TARGET_RE = re.compile(r"\bmake\s+([A-Za-z0-9_.-]+)")
+NPM_SCRIPT_RUN_RE = re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+run\s+([A-Za-z0-9_][A-Za-z0-9_:-]*)")
+NPM_SCRIPT_SHORTHAND_RE = re.compile(r"\b(?:pnpm|yarn)\s+([A-Za-z0-9_][A-Za-z0-9_:-]*)")
+NPM_BUILTIN_SUBCOMMANDS = {
+    "install",
+    "i",
+    "ci",
+    "add",
+    "remove",
+    "rm",
+    "uninstall",
+    "un",
+    "init",
+    "create",
+    "exec",
+    "dlx",
+    "x",
+    "run",
+    "update",
+    "up",
+    "upgrade",
+    "outdated",
+    "audit",
+    "fund",
+    "info",
+    "view",
+    "show",
+    "list",
+    "ls",
+    "why",
+    "explain",
+    "config",
+    "set",
+    "get",
+    "cache",
+    "store",
+    "env",
+    "global",
+    "workspaces",
+    "workspace",
+    "link",
+    "unlink",
+    "publish",
+    "pack",
+    "login",
+    "logout",
+    "whoami",
+    "version",
+    "help",
+    "prune",
+    "dedupe",
+    "rebuild",
+    "doctor",
+    "ping",
+    "patch",
+    "import",
+    "fetch",
+    "deploy",
+    "self-update",
+}
+
+MAKE_TARGET_BACKTICK_RE = re.compile(r"`make\s+([A-Za-z0-9_][A-Za-z0-9_.-]*)(?:\s[^`]*)?`")
+MAKE_TARGET_CMD_RE = re.compile(
+    r"(?:运行|执行|\brun\b|\bexecute\b)\s+`?make\s+([A-Za-z0-9_][A-Za-z0-9_.-]*)`?",
+    re.I,
+)
+MAKE_PROSE_STOPWORDS = {
+    "sure",
+    "it",
+    "a",
+    "an",
+    "the",
+    "sense",
+    "changes",
+    "progress",
+    "use",
+    "way",
+    "up",
+    "out",
+}
+
 PACKAGE_CN_RE = re.compile(
     r"(?:已安装|安装了|依赖包|依赖项|依赖|使用包|安装了包)\s*`([A-Za-z0-9_@./-]+)`"
 )
@@ -102,33 +246,255 @@ PACKAGE_EN_RE = re.compile(
     re.I,
 )
 ENV_VAR_CN_RE = re.compile(
-    r"(?:环境变量)\s*`?([A-Z][A-Z0-9_]{2,})`?(?:\s*(?:已配置|已设置|存在))?"
+    r"(?:环境变量)\s*`?([A-Z][A-Z0-9_]{2,})`?\s*(?:已配置|已设置|已定义|已生效|已提供|已存在|存在|可用)"
 )
 ENV_VAR_CN_POST_RE = re.compile(
-    r"`([A-Z][A-Z0-9_]{2,})`\s*(?:环境变量)?(?:已配置|已设置|已定义|存在)"
+    r"`([A-Z][A-Z0-9_]{2,})`\s*(?:环境变量)?\s*(?:已配置|已设置|已定义|已生效|存在)"
 )
 ENV_VAR_EN_RE = re.compile(
-    r"(?:env(?:ironment)?\s+var(?:iable)?)\s+`?([A-Z][A-Z0-9_]{2,})`?",
+    r"(?:env(?:ironment)?\s+var(?:iable)?)\s+`?([A-Z][A-Z0-9_]{2,})`?\s+"
+    r"(?:is\s+(?:set|configured|defined|present|available|exported)|exists)\b",
+    re.I,
+)
+ENV_VAR_EN_POST_RE = re.compile(
+    r"`([A-Z][A-Z0-9_]{2,})`\s+(?:env(?:ironment)?\s+var(?:iable)?\s+)?"
+    r"(?:is\s+(?:set|configured|defined|present|available|exported)|exists)\b",
     re.I,
 )
 
+SENTENCE_SPLIT_CAPTURE_RE = re.compile(
+    r"(\n+|[。！？!?;；]+|(?<!\be\.g)(?<!\bi\.e)(?<!\betc)\.\s+)"
+)
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Strip Markdown fenced code blocks (```, ````, ~~~, including unclosed fences)."""
+    if not text:
+        return ""
+    kept: list[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if not in_fence:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                ch = stripped[0]
+                run_len = 0
+                while run_len < len(stripped) and stripped[run_len] == ch:
+                    run_len += 1
+                info = stripped[run_len:]
+                if ch == "`" and "`" in info:
+                    kept.append(line)
+                    continue
+                in_fence = True
+                fence_char = ch
+                fence_len = run_len
+                continue
+            kept.append(line)
+        else:
+            if stripped.startswith(fence_char):
+                run_len = 0
+                while run_len < len(stripped) and stripped[run_len] == fence_char:
+                    run_len += 1
+                if run_len >= fence_len and not stripped[run_len:].strip():
+                    in_fence = False
+                    fence_char = ""
+                    fence_len = 0
+            continue
+
+    return "\n".join(kept)
+
+
+def _clause_prefix(text: str, match_start: int, window: int = 36) -> str:
+    raw = text[max(0, match_start - window) : match_start]
+    matches = list(CLAUSE_DELIM_RE.finditer(raw))
+    if matches:
+        return raw[matches[-1].end() :]
+    return raw
+
 
 def _is_negated(text: str, match_start: int) -> bool:
-    prefix = text[max(0, match_start - 16) : match_start]
+    prefix = _clause_prefix(text, match_start)
     return bool(NEGATION_PREFIX_RE.search(prefix))
 
 
+def _is_non_assertive(text: str, match_start: int) -> bool:
+    prefix = _clause_prefix(text, match_start)
+    return bool(NON_ASSERTIVE_PREFIX_RE.search(prefix))
+
+
+def _is_non_file_tech_name(
+    fpath: str,
+    extra_ignored: set[str] | None = None,
+) -> bool:
+    low = fpath.lower()
+    if "/" not in fpath and low in NON_FILE_TECH_NAMES:
+        return True
+    if extra_ignored and low in extra_ignored:
+        return True
+    return False
+
+
+def _split_sentences_with_flags(text: str) -> list[tuple[str, bool]]:
+    parts = SENTENCE_SPLIT_CAPTURE_RE.split(text)
+    result: list[tuple[str, bool]] = []
+    idx = 0
+    while idx < len(parts):
+        chunk = parts[idx].strip()
+        delim = parts[idx + 1] if idx + 1 < len(parts) else ""
+        idx += 2
+        if chunk:
+            is_question = "?" in delim or "？" in delim or chunk.endswith(("?", "？"))
+            result.append((chunk, is_question))
+    return result
+
+
 def _split_sentences(text: str) -> list[str]:
-    return [s.strip() for s in re.split(r"[\n。！？!?;；]+", text) if s.strip()]
+    return [s for s, _ in _split_sentences_with_flags(text)]
+
+
+def parse_explicit_claims(
+    explicit_claims: list[dict[str, Any]] | None,
+) -> tuple[list[Claim], list[dict[str, Any]]]:
+    """Validate and parse explicit structured claims (fail-closed error collection)."""
+    valid: list[Claim] = []
+    errors: list[dict[str, Any]] = []
+
+    if explicit_claims is None:
+        return valid, errors
+    if not isinstance(explicit_claims, list):
+        errors.append(
+            {
+                "index": 0,
+                "error": "explicit_claims must be a list of claim objects.",
+                "raw": explicit_claims,
+            }
+        )
+        return valid, errors
+
+    for idx, item in enumerate(explicit_claims):
+        if not isinstance(item, dict):
+            errors.append(
+                {
+                    "index": idx,
+                    "error": f"explicit_claims[{idx}] must be an object, got {type(item).__name__}.",
+                    "raw": item,
+                }
+            )
+            continue
+
+        cat_raw = item.get("category")
+        if not isinstance(cat_raw, str):
+            errors.append(
+                {
+                    "index": idx,
+                    "error": f"explicit_claims[{idx}] has missing or non-string category: {cat_raw!r}.",
+                    "raw": item,
+                }
+            )
+            continue
+
+        try:
+            cat = ClaimCategory(cat_raw.strip().lower())
+        except ValueError:
+            errors.append(
+                {
+                    "index": idx,
+                    "error": f"explicit_claims[{idx}] has unknown category: {cat_raw!r}.",
+                    "raw": item,
+                }
+            )
+            continue
+
+        line_start = item.get("line_start")
+        line_end = item.get("line_end")
+        if line_start is not None and (isinstance(line_start, bool) or not isinstance(line_start, int)):
+            errors.append(
+                {
+                    "index": idx,
+                    "error": f"explicit_claims[{idx}].line_start must be an integer.",
+                    "raw": item,
+                }
+            )
+            continue
+        if line_end is not None and (isinstance(line_end, bool) or not isinstance(line_end, int)):
+            errors.append(
+                {
+                    "index": idx,
+                    "error": f"explicit_claims[{idx}].line_end must be an integer.",
+                    "raw": item,
+                }
+            )
+            continue
+
+        bad_str_field = None
+        for str_key in ("subtype", "file_path", "symbol", "target", "action"):
+            val = item.get(str_key)
+            if val is not None and not isinstance(val, str):
+                bad_str_field = str_key
+                break
+        if bad_str_field is not None:
+            errors.append(
+                {
+                    "index": idx,
+                    "error": f"explicit_claims[{idx}].{bad_str_field} must be a string.",
+                    "raw": item,
+                }
+            )
+            continue
+
+        valid.append(
+            Claim(
+                category=cat,
+                raw_text=str(item.get("raw_text", item.get("text", "explicit claim"))),
+                subtype=str(item.get("subtype") or ""),
+                file_path=item.get("file_path"),
+                line_start=line_start,
+                line_end=line_end,
+                symbol=item.get("symbol"),
+                target=item.get("target"),
+                action=item.get("action"),
+                source="explicit",
+            )
+        )
+
+    return valid, errors
+
+
+def merge_claims(explicit: list[Claim], extracted: list[Claim]) -> list[Claim]:
+    """Combine claim lists while preserving order and deduplicating identical keys."""
+    merged: list[Claim] = []
+    seen_keys: set[tuple[Any, ...]] = set()
+    for c in [*explicit, *extracted]:
+        key = (
+            c.category.value,
+            c.subtype,
+            c.file_path,
+            c.line_start,
+            c.line_end,
+            c.symbol,
+            c.target,
+            c.action,
+        )
+        if key not in seen_keys:
+            seen_keys.add(key)
+            merged.append(c)
+    return merged
 
 
 def extract_claims(
     candidate_response: str,
     explicit_claims: list[dict[str, Any]] | None = None,
+    extra_ignore_file_names: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> list[Claim]:
     """Extract verifiable claims across all 4 dimensions from response text + explicit claims."""
     claims: list[Claim] = []
     seen_keys: set[tuple[Any, ...]] = set()
+    extra_ignored_set = {
+        str(x).strip().lower() for x in (extra_ignore_file_names or ()) if str(x).strip()
+    }
 
     def add_claim(c: Claim) -> None:
         key = (
@@ -146,57 +512,44 @@ def extract_claims(
             claims.append(c)
 
     # 0. Explicit structured claims provided by host/agent
-    for item in explicit_claims or []:
-        cat_raw = str(item.get("category", "")).strip().lower()
-        try:
-            cat = ClaimCategory(cat_raw)
-        except ValueError:
-            continue
-        add_claim(
-            Claim(
-                category=cat,
-                raw_text=str(item.get("raw_text", item.get("text", "explicit claim"))),
-                subtype=str(item.get("subtype", "")),
-                file_path=item.get("file_path"),
-                line_start=item.get("line_start"),
-                line_end=item.get("line_end"),
-                symbol=item.get("symbol"),
-                target=item.get("target"),
-                action=item.get("action"),
-                source="explicit",
-            )
-        )
+    parsed_explicit, _ = parse_explicit_claims(explicit_claims)
+    for c in parsed_explicit:
+        add_claim(c)
 
     # Strip fenced code blocks so illustrative snippets don't create false-positive claims
-    text = FENCED_CODE_BLOCK_RE.sub("", candidate_response or "")
+    text = _strip_fenced_code_blocks(candidate_response or "")
     if not text.strip():
         return claims
 
+    sentences_with_flags = _split_sentences_with_flags(text)
+
     # 1. Test / Build / Lint / Typecheck claims
-    for subtype, patterns in (
-        ("test", TEST_CLAIM_PATTERNS),
-        ("build", BUILD_CLAIM_PATTERNS),
-        ("lint", LINT_CLAIM_PATTERNS),
-        ("typecheck", TYPECHECK_CLAIM_PATTERNS),
-    ):
-        for pat in patterns:
-            for m in pat.finditer(text):
-                if _is_negated(text, m.start()):
-                    continue
-                add_claim(
-                    Claim(
-                        category=ClaimCategory.TEST_OR_BUILD,
-                        subtype=subtype,
-                        raw_text=m.group(0),
+    for sentence, is_question in sentences_with_flags:
+        if is_question:
+            continue
+        for subtype, patterns in (
+            ("test", TEST_CLAIM_PATTERNS),
+            ("build", BUILD_CLAIM_PATTERNS),
+            ("lint", LINT_CLAIM_PATTERNS),
+            ("typecheck", TYPECHECK_CLAIM_PATTERNS),
+        ):
+            for pat in patterns:
+                for m in pat.finditer(sentence):
+                    if _is_negated(sentence, m.start()) or _is_non_assertive(sentence, m.start()):
+                        continue
+                    add_claim(
+                        Claim(
+                            category=ClaimCategory.TEST_OR_BUILD,
+                            subtype=subtype,
+                            raw_text=m.group(0),
+                        )
                     )
-                )
 
     # 2. Code references (file, line, symbol)
-    referenced_files: set[str] = set()
-
     for m in FILE_WITH_LINE_RE.finditer(text):
         fpath, start_s, end_s = m.group(1), m.group(2), m.group(3)
-        referenced_files.add(fpath)
+        if _is_non_file_tech_name(fpath, extra_ignored_set):
+            continue
         add_claim(
             Claim(
                 category=ClaimCategory.CODE_REFERENCE,
@@ -210,7 +563,8 @@ def extract_claims(
 
     for m in FILE_CN_LINE_RE.finditer(text):
         fpath, start_s, end_s = m.group(1), m.group(2), m.group(3)
-        referenced_files.add(fpath)
+        if _is_non_file_tech_name(fpath, extra_ignored_set):
+            continue
         add_claim(
             Claim(
                 category=ClaimCategory.CODE_REFERENCE,
@@ -224,7 +578,8 @@ def extract_claims(
 
     for m in EN_LINE_OF_FILE_RE.finditer(text):
         start_s, end_s, fpath = m.group(1), m.group(2), m.group(3)
-        referenced_files.add(fpath)
+        if _is_non_file_tech_name(fpath, extra_ignored_set):
+            continue
         add_claim(
             Claim(
                 category=ClaimCategory.CODE_REFERENCE,
@@ -237,39 +592,48 @@ def extract_claims(
         )
 
     for m in FILE_DOUBLE_COLON_SYMBOL_RE.finditer(text):
-        fpath, sym = m.group(1), m.group(2)
-        referenced_files.add(fpath)
+        fpath, start_s, end_s, sym = m.group(1), m.group(2), m.group(3), m.group(4)
+        if _is_non_file_tech_name(fpath, extra_ignored_set) or FILENAME_LIKE_RE.match(sym):
+            continue
         add_claim(
             Claim(
                 category=ClaimCategory.CODE_REFERENCE,
                 subtype="symbol",
                 file_path=fpath,
+                line_start=int(start_s) if start_s else None,
+                line_end=(int(end_s) if end_s else int(start_s)) if start_s else None,
                 symbol=sym,
                 raw_text=m.group(0),
             )
         )
 
     for m in FILE_SYMBOL_CN_RE.finditer(text):
-        fpath, sym = m.group(1), m.group(2)
-        referenced_files.add(fpath)
+        fpath, start_s, end_s, sym = m.group(1), m.group(2), m.group(3), m.group(4)
+        if _is_non_file_tech_name(fpath, extra_ignored_set) or FILENAME_LIKE_RE.match(sym):
+            continue
         add_claim(
             Claim(
                 category=ClaimCategory.CODE_REFERENCE,
                 subtype="symbol",
                 file_path=fpath,
+                line_start=int(start_s) if start_s else None,
+                line_end=(int(end_s) if end_s else int(start_s)) if start_s else None,
                 symbol=sym,
                 raw_text=m.group(0),
             )
         )
 
     for m in FILE_SYMBOL_EN_RE.finditer(text):
-        sym, fpath = m.group(1), m.group(2)
-        referenced_files.add(fpath)
+        sym, fpath, start_s, end_s = m.group(1), m.group(2), m.group(3), m.group(4)
+        if _is_non_file_tech_name(fpath, extra_ignored_set) or FILENAME_LIKE_RE.match(sym):
+            continue
         add_claim(
             Claim(
                 category=ClaimCategory.CODE_REFERENCE,
                 subtype="symbol",
                 file_path=fpath,
+                line_start=int(start_s) if start_s else None,
+                line_end=(int(end_s) if end_s else int(start_s)) if start_s else None,
                 symbol=sym,
                 raw_text=m.group(0),
             )
@@ -278,10 +642,11 @@ def extract_claims(
     for pat in (BACKTICK_FILE_RE, SLASH_FILE_RE):
         for m in pat.finditer(text):
             fpath = m.group(1)
+            if _is_non_file_tech_name(fpath, extra_ignored_set):
+                continue
             prefix = text[max(0, m.start() - 8) : m.start()]
             if "://" in prefix:
                 continue
-            referenced_files.add(fpath)
             add_claim(
                 Claim(
                     category=ClaimCategory.CODE_REFERENCE,
@@ -291,57 +656,114 @@ def extract_claims(
                 )
             )
 
-    # 3. Modification claims (sentence-scoped binding to mentioned files/symbols)
-    for sentence in _split_sentences(text):
-        detected_action: str | None = None
-        for action_name, pat in MOD_ACTION_PATTERNS:
-            m = pat.search(sentence)
-            if m and not _is_negated(sentence, m.start()):
-                detected_action = action_name
-                break
-        if not detected_action:
+    # 3. Modification claims (sentence-scoped positional binding to files/symbols)
+    for sentence, is_question in sentences_with_flags:
+        if is_question:
             continue
 
-        sent_files: list[str] = []
-        for pat in (FILE_WITH_LINE_RE, BACKTICK_FILE_RE, SLASH_FILE_RE):
-            for fm in pat.finditer(sentence):
-                fp = fm.group(1)
-                if fp not in sent_files:
-                    sent_files.append(fp)
+        action_hits: list[tuple[int, str]] = []
+        for action_name, pat in MOD_ACTION_PATTERNS:
+            for m in pat.finditer(sentence):
+                if not _is_negated(sentence, m.start()) and not _is_non_assertive(sentence, m.start()):
+                    action_hits.append((m.start(), action_name))
+        if not action_hits:
+            continue
+        action_hits.sort(key=lambda x: x[0])
 
-        sent_symbols: list[str] = []
+        file_positions: dict[str, int] = {}
+
+        def record_file(fp: str, pos: int) -> None:
+            if _is_non_file_tech_name(fp, extra_ignored_set):
+                return
+            if fp not in file_positions or pos < file_positions[fp]:
+                file_positions[fp] = pos
+
+        for pat in (FILE_WITH_LINE_RE, FILE_CN_LINE_RE, BACKTICK_FILE_RE, SLASH_FILE_RE):
+            for fm in pat.finditer(sentence):
+                prefix = sentence[max(0, fm.start() - 8) : fm.start()]
+                if "://" in prefix:
+                    continue
+                record_file(fm.group(1), fm.start())
+
+        for fm in EN_LINE_OF_FILE_RE.finditer(sentence):
+            record_file(fm.group(3), fm.start())
+
+        file_to_symbols: dict[str, list[str]] = {}
         for pat in (FILE_DOUBLE_COLON_SYMBOL_RE, FILE_SYMBOL_CN_RE):
             for sm in pat.finditer(sentence):
-                sent_symbols.append(sm.group(2))
+                fp, sym = sm.group(1), sm.group(4)
+                if _is_non_file_tech_name(fp, extra_ignored_set) or FILENAME_LIKE_RE.match(sym):
+                    continue
+                record_file(fp, sm.start())
+                syms = file_to_symbols.setdefault(fp, [])
+                if sym not in syms:
+                    syms.append(sym)
         for sm in FILE_SYMBOL_EN_RE.finditer(sentence):
-            sent_symbols.append(sm.group(1))
+            sym, fp = sm.group(1), sm.group(2)
+            if _is_non_file_tech_name(fp, extra_ignored_set) or FILENAME_LIKE_RE.match(sym):
+                continue
+            record_file(fp, sm.start())
+            syms = file_to_symbols.setdefault(fp, [])
+            if sym not in syms:
+                syms.append(sym)
 
-        if sent_files:
-            for fp in sent_files:
-                add_claim(
-                    Claim(
-                        category=ClaimCategory.MODIFICATION,
-                        subtype="file_change",
-                        file_path=fp,
-                        symbol=sent_symbols[0] if sent_symbols else None,
-                        action=detected_action,
-                        raw_text=sentence,
+        if file_positions:
+            for fp, fpos in sorted(file_positions.items(), key=lambda x: x[1]):
+                preceding = [a for a in action_hits if a[0] <= fpos]
+                if preceding:
+                    chosen_action = preceding[-1][1]
+                else:
+                    chosen_action = min(action_hits, key=lambda a: abs(a[0] - fpos))[1]
+
+                bound_syms = file_to_symbols.get(fp)
+                if bound_syms:
+                    for sym in bound_syms:
+                        add_claim(
+                            Claim(
+                                category=ClaimCategory.MODIFICATION,
+                                subtype="file_change",
+                                file_path=fp,
+                                symbol=sym,
+                                action=chosen_action,
+                                raw_text=sentence,
+                            )
+                        )
+                else:
+                    add_claim(
+                        Claim(
+                            category=ClaimCategory.MODIFICATION,
+                            subtype="file_change",
+                            file_path=fp,
+                            symbol=None,
+                            action=chosen_action,
+                            raw_text=sentence,
+                        )
                     )
-                )
         else:
             add_claim(
                 Claim(
                     category=ClaimCategory.MODIFICATION,
                     subtype="workspace_change",
-                    action=detected_action,
+                    action=action_hits[0][1],
                     raw_text=sentence,
                 )
             )
 
     # 4. Local environment, scripts, and dependencies
-    for m in NPM_SCRIPT_RE.finditer(text):
+    for m in NPM_SCRIPT_RUN_RE.finditer(text):
         script = m.group(1)
-        if script not in {"install", "add", "remove", "init", "i", "ci", "exec", "dlx"}:
+        add_claim(
+            Claim(
+                category=ClaimCategory.ENV_DEPENDENCY,
+                subtype="npm_script",
+                target=script,
+                raw_text=m.group(0),
+            )
+        )
+
+    for m in NPM_SCRIPT_SHORTHAND_RE.finditer(text):
+        script = m.group(1)
+        if script.lower() not in NPM_BUILTIN_SUBCOMMANDS:
             add_claim(
                 Claim(
                     category=ClaimCategory.ENV_DEPENDENCY,
@@ -351,12 +773,25 @@ def extract_claims(
                 )
             )
 
-    for m in MAKE_TARGET_RE.finditer(text):
+    for m in MAKE_TARGET_BACKTICK_RE.finditer(text):
         add_claim(
             Claim(
                 category=ClaimCategory.ENV_DEPENDENCY,
                 subtype="make_target",
                 target=m.group(1),
+                raw_text=m.group(0),
+            )
+        )
+
+    for m in MAKE_TARGET_CMD_RE.finditer(text):
+        target = m.group(1)
+        if target.lower() in MAKE_PROSE_STOPWORDS and "`" not in m.group(0):
+            continue
+        add_claim(
+            Claim(
+                category=ClaimCategory.ENV_DEPENDENCY,
+                subtype="make_target",
+                target=target,
                 raw_text=m.group(0),
             )
         )
@@ -372,8 +807,10 @@ def extract_claims(
                 )
             )
 
-    for pat in (ENV_VAR_CN_RE, ENV_VAR_CN_POST_RE, ENV_VAR_EN_RE):
+    for pat in (ENV_VAR_CN_RE, ENV_VAR_CN_POST_RE, ENV_VAR_EN_RE, ENV_VAR_EN_POST_RE):
         for m in pat.finditer(text):
+            if _is_negated(text, m.start()) or _is_non_assertive(text, m.start()):
+                continue
             add_claim(
                 Claim(
                     category=ClaimCategory.ENV_DEPENDENCY,

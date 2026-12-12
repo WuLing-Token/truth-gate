@@ -9,11 +9,18 @@ from typing import Tuple
 
 from ..models import Claim, Finding, FindingStatus, RemediationStep
 
+MAX_INSPECT_FILE_BYTES = 2 * 1024 * 1024  # 2 MiB
+
 
 def _resolve_safe_path(workspace_root: Path, rel_path: str) -> Path | None:
     root = workspace_root.resolve()
-    cleaned = rel_path.strip().lstrip("./")
-    candidate = (root / cleaned).resolve()
+    cleaned = rel_path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        return None
+    p = Path(cleaned)
+    candidate = p.resolve() if p.is_absolute() else (root / p).resolve()
     try:
         candidate.relative_to(root)
     except ValueError:
@@ -21,53 +28,251 @@ def _resolve_safe_path(workspace_root: Path, rel_path: str) -> Path | None:
     return candidate
 
 
-def _extract_python_symbols(source: str) -> dict[str, list[tuple[int, int]]]:
-    """Return mapping of symbol_name -> list of (start_line, end_line) using AST."""
+def _node_span(node: ast.AST) -> tuple[int, int]:
+    lineno = getattr(node, "lineno", 1)
+    dec_lines = [getattr(d, "lineno", lineno) for d in getattr(node, "decorator_list", [])]
+    start = min([lineno, *dec_lines]) if dec_lines else lineno
+    end = getattr(node, "end_lineno", lineno) or lineno
+    return (start, max(start, end))
+
+
+def _extract_python_ast_info(
+    source: str,
+) -> tuple[bool, dict[str, list[tuple[int, int]]], set[str], dict[str, list[int]]]:
+    """Parse Python AST for symbol definitions, defined classes, and real identifier lines."""
     symbols: dict[str, list[tuple[int, int]]] = {}
+    defined_classes: set[str] = set()
+    ast_identifiers: dict[str, list[int]] = {}
+
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return symbols
+        return False, symbols, defined_classes, ast_identifiers
 
-    def record(name: str, node: ast.AST) -> None:
-        start = getattr(node, "lineno", 1)
-        end = getattr(node, "end_lineno", start) or start
-        symbols.setdefault(name, []).append((start, end))
+    def record(name: str, span: tuple[int, int]) -> None:
+        if not name:
+            return
+        bucket = symbols.setdefault(name, [])
+        if span not in bucket:
+            bucket.append(span)
 
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            record(node.name, node)
-        elif isinstance(node, ast.ClassDef):
-            record(node.name, node)
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    record(child.name, child)
-                    record(f"{node.name}.{child.name}", child)
-                elif isinstance(child, ast.Assign):
-                    for target in child.targets:
-                        if isinstance(target, ast.Name):
-                            record(f"{node.name}.{target.id}", child)
-                            record(target.id, child)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    record(target.id, node)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            record(node.target.id, node)
+    def record_assign_target(target: ast.AST, span: tuple[int, int], class_chain: list[str]) -> None:
+        if isinstance(target, ast.Name):
+            record(target.id, span)
+            if class_chain:
+                record(f"{class_chain[-1]}.{target.id}", span)
+                record(f"{'.'.join(class_chain)}.{target.id}", span)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                record_assign_target(elt, span, class_chain)
 
+    def walk_block(
+        stmts: list[ast.stmt],
+        class_chain: list[str],
+        func_chain: list[str],
+        inside_func: bool,
+    ) -> None:
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                span = _node_span(node)
+                record(node.name, span)
+                if class_chain:
+                    record(f"{class_chain[-1]}.{node.name}", span)
+                    record(f"{'.'.join(class_chain)}.{node.name}", span)
+                if func_chain:
+                    record(f"{func_chain[-1]}.{node.name}", span)
+                    record(f"{'.'.join(func_chain)}.{node.name}", span)
+                walk_block(node.body, class_chain, [*func_chain, node.name], True)
+            elif isinstance(node, ast.ClassDef):
+                span = _node_span(node)
+                record(node.name, span)
+                defined_classes.add(node.name)
+                if class_chain:
+                    dotted = f"{'.'.join(class_chain)}.{node.name}"
+                    record(dotted, span)
+                    defined_classes.add(dotted)
+                    record(f"{class_chain[-1]}.{node.name}", span)
+                    defined_classes.add(f"{class_chain[-1]}.{node.name}")
+                walk_block(node.body, [*class_chain, node.name], func_chain, False)
+            elif isinstance(node, ast.Assign):
+                if not inside_func:
+                    span = _node_span(node)
+                    for target in node.targets:
+                        record_assign_target(target, span, class_chain)
+            elif isinstance(node, ast.AnnAssign):
+                if not inside_func:
+                    span = _node_span(node)
+                    record_assign_target(node.target, span, class_chain)
+            elif isinstance(node, ast.Import):
+                span = _node_span(node)
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".")[0]
+                    record(bound, span)
+                    if not alias.asname and "." in alias.name:
+                        record(alias.name, span)
+            elif isinstance(node, ast.ImportFrom):
+                span = _node_span(node)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name
+                    record(bound, span)
+            elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                walk_block(node.body, class_chain, func_chain, inside_func)
+                walk_block(node.orelse, class_chain, func_chain, inside_func)
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                walk_block(node.body, class_chain, func_chain, inside_func)
+            elif hasattr(ast, "TryStar") and isinstance(node, ast.TryStar):
+                walk_block(node.body, class_chain, func_chain, inside_func)
+                for handler in node.handlers:
+                    walk_block(handler.body, class_chain, func_chain, inside_func)
+                walk_block(node.orelse, class_chain, func_chain, inside_func)
+                walk_block(node.finalbody, class_chain, func_chain, inside_func)
+            elif isinstance(node, ast.Try):
+                walk_block(node.body, class_chain, func_chain, inside_func)
+                for handler in node.handlers:
+                    walk_block(handler.body, class_chain, func_chain, inside_func)
+                walk_block(node.orelse, class_chain, func_chain, inside_func)
+                walk_block(node.finalbody, class_chain, func_chain, inside_func)
+            elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+                for case in node.cases:
+                    walk_block(case.body, class_chain, func_chain, inside_func)
+
+    walk_block(tree.body, [], [], False)
+
+    seen_id_lines: dict[str, set[int]] = {}
+    for node in ast.walk(tree):
+        ln = getattr(node, "lineno", None)
+        if ln is None:
+            continue
+        if isinstance(node, ast.Name):
+            seen_id_lines.setdefault(node.id, set()).add(ln)
+        elif isinstance(node, ast.Attribute):
+            seen_id_lines.setdefault(node.attr, set()).add(ln)
+        elif isinstance(node, ast.arg):
+            seen_id_lines.setdefault(node.arg, set()).add(ln)
+
+    for name, lines_set in seen_id_lines.items():
+        ast_identifiers[name] = sorted(lines_set)
+
+    return True, symbols, defined_classes, ast_identifiers
+
+
+def _extract_python_symbols(source: str) -> dict[str, list[tuple[int, int]]]:
+    """Return mapping of symbol_name -> list of (start_line, end_line) using AST."""
+    _, symbols, _, _ = _extract_python_ast_info(source)
     return symbols
 
 
-def _find_generic_symbol_lines(source: str, symbol: str) -> list[int]:
+def _strip_comments_preserving_lines(source: str, suffix: str = "") -> str:
+    """Strip comments from non-Python source files while preserving exact line numbers."""
+    ext = suffix.lower()
+    use_c_comments = ext in {
+        ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java",
+        ".kt", ".c", ".cc", ".cpp", ".h", ".hpp", ".cs", ".php", ".css", ".scss",
+        ".vue", ".svelte",
+    }
+    use_hash_comments = ext in {
+        ".py", ".sh", ".bash", ".zsh", ".rb", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".env",
+    }
+    use_sql_comments = ext == ".sql"
+    use_html_comments = ext in {".html", ".xml", ".svg", ".vue", ".svelte"}
+
+    if not (use_c_comments or use_hash_comments or use_sql_comments or use_html_comments):
+        return source
+
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    allow_backtick = ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".vue", ".svelte"}
+
+    while i < n:
+        ch = source[i]
+        # Preserve strings so URLs like "https://..." are not stripped as comments
+        if ch in ('"', "'") or (allow_backtick and ch == "`"):
+            quote = ch
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n and quote != "`":
+                    i += 1
+                    out.append(source[i])
+                    i += 1
+                    continue
+                i += 1
+                if c == quote:
+                    break
+            continue
+
+        if (use_c_comments or use_sql_comments) and source.startswith("/*", i):
+            out.append("  ")
+            i += 2
+            while i < n and not source.startswith("*/", i):
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append("  ")
+                i += 2
+            continue
+
+        if use_html_comments and source.startswith("<!--", i):
+            out.append("    ")
+            i += 4
+            while i < n and not source.startswith("-->", i):
+                out.append("\n" if source[i] == "\n" else " ")
+                i += 1
+            if i < n:
+                out.append("   ")
+                i += 3
+            continue
+
+        if use_c_comments and source.startswith("//", i):
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if use_sql_comments and source.startswith("--", i):
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        if use_hash_comments and ch == "#":
+            while i < n and source[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+
+        out.append(ch)
+        i += 1
+
+    return "".join(out)
+
+
+def _find_generic_symbol_lines(source: str, symbol: str, suffix: str = "") -> list[int]:
     """Find definition or exact identifier lines for non-Python files (JS/TS/Go/Rust/etc.)."""
+    cleaned = _strip_comments_preserving_lines(source, suffix=suffix)
     base_name = symbol.split(".")[-1]
     escaped = re.escape(base_name)
     decl_patterns = [
-        re.compile(rf"\b(?:function|class|interface|type|enum|struct|trait|fn|def|func)\s+{escaped}\b"),
-        re.compile(rf"\b(?:export\s+)?(?:const|let|var)\s+{escaped}\b"),
-        re.compile(rf"^\s*(?:async\s+)?{escaped}\s*\([^)]*\)\s*\{{", re.M),
+        re.compile(
+            rf"\b(?:export\s+(?:default\s+)?)?(?:async\s+)?"
+            rf"(?:function|class|interface|type|enum|struct|trait|impl|module|fn|def|defp|func)\s+"
+            rf"(?:\([^)]*\)\s*)?{escaped}\b"
+        ),
+        re.compile(
+            rf"\b(?:pub(?:\([^)]*\))?\s+)+(?:async\s+)?(?:fn|struct|enum|trait|type|const|static|mod)\s+{escaped}\b"
+        ),
+        re.compile(rf"\b(?:export\s+(?:default\s+)?)?(?:const|let|var)\s+{escaped}\b"),
+        re.compile(
+            rf"^\s*(?:(?:public|private|protected|internal|static|async|override|final)\s+)*{escaped}\s*\([^)]*\)\s*(?::[^{{;]+)?\s*\{{",
+            re.M,
+        ),
     ]
-    lines = source.splitlines()
+    lines = cleaned.splitlines()
     matched_lines: list[int] = []
     for idx, line in enumerate(lines, start=1):
         if any(p.search(line) for p in decl_patterns):
@@ -76,7 +281,7 @@ def _find_generic_symbol_lines(source: str, symbol: str) -> list[int]:
     if matched_lines:
         return matched_lines
 
-    # Fallback: exact word-boundary identifier match anywhere in file
+    # Fallback: exact word-boundary identifier match anywhere in comment-stripped source
     token_re = re.compile(rf"\b{escaped}\b")
     for idx, line in enumerate(lines, start=1):
         if token_re.search(line):
@@ -148,6 +353,108 @@ def verify_code_reference(
         )
 
     try:
+        file_size = resolved.stat().st_size
+    except OSError as exc:
+        return (
+            Finding(
+                dimension="code_reference",
+                status=FindingStatus.FAIL,
+                code="FILE_UNREADABLE",
+                message=f"Could not stat '{claim.file_path}': {exc}",
+                claim=claim.to_dict(),
+            ),
+            RemediationStep(
+                code="FILE_UNREADABLE",
+                dimension="code_reference",
+                action=f"Check file permissions for '{claim.file_path}'.",
+                suggested_tool="truth_gate_check_references",
+                suggested_args={"references": [{"file_path": claim.file_path}]},
+            ),
+        )
+
+    # Pure file existence check needs no content read
+    if claim.line_start is None and not claim.symbol:
+        return (
+            Finding(
+                dimension="code_reference",
+                status=FindingStatus.PASS,
+                code="REFERENCE_VERIFIED",
+                message=f"Verified reference to '{claim.file_path}'.",
+                claim=claim.to_dict(),
+                evidence={
+                    "file_path": claim.file_path,
+                    "file_size": file_size,
+                },
+            ),
+            None,
+        )
+
+    if file_size > MAX_INSPECT_FILE_BYTES:
+        return (
+            Finding(
+                dimension="code_reference",
+                status=FindingStatus.FAIL,
+                code="FILE_TOO_LARGE",
+                message=(
+                    f"Referenced file '{claim.file_path}' is too large to inspect lines/symbols "
+                    f"({file_size} bytes > {MAX_INSPECT_FILE_BYTES} bytes)."
+                ),
+                claim=claim.to_dict(),
+                evidence={"file_path": claim.file_path, "file_size": file_size},
+            ),
+            RemediationStep(
+                code="FILE_TOO_LARGE",
+                dimension="code_reference",
+                action=f"Reference '{claim.file_path}' without line/symbol claims or split large file.",
+                suggested_tool="truth_gate_check_references",
+                suggested_args={"references": [{"file_path": claim.file_path}]},
+            ),
+        )
+
+    try:
+        with open(resolved, "rb") as fh:
+            head_chunk = fh.read(8192)
+    except OSError as exc:
+        return (
+            Finding(
+                dimension="code_reference",
+                status=FindingStatus.FAIL,
+                code="FILE_UNREADABLE",
+                message=f"Could not read '{claim.file_path}': {exc}",
+                claim=claim.to_dict(),
+            ),
+            RemediationStep(
+                code="FILE_UNREADABLE",
+                dimension="code_reference",
+                action=f"Check file permissions for '{claim.file_path}'.",
+                suggested_tool="truth_gate_check_references",
+                suggested_args={"references": [{"file_path": claim.file_path}]},
+            ),
+        )
+
+    if b"\x00" in head_chunk:
+        return (
+            Finding(
+                dimension="code_reference",
+                status=FindingStatus.FAIL,
+                code="BINARY_FILE_UNSUPPORTED",
+                message=(
+                    f"Referenced file '{claim.file_path}' appears to be binary; "
+                    f"line/symbol citations are unsupported."
+                ),
+                claim=claim.to_dict(),
+                evidence={"file_path": claim.file_path},
+            ),
+            RemediationStep(
+                code="BINARY_FILE_UNSUPPORTED",
+                dimension="code_reference",
+                action=f"Remove line/symbol citations for binary file '{claim.file_path}'.",
+                suggested_tool="truth_gate_check_references",
+                suggested_args={"references": [{"file_path": claim.file_path}]},
+            ),
+        )
+
+    try:
         content = resolved.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         return (
@@ -209,24 +516,36 @@ def verify_code_reference(
         matched_spans: list[tuple[int, int]] = []
 
         if resolved.suffix == ".py":
-            py_symbols = _extract_python_symbols(content)
-            if claim.symbol in py_symbols:
-                symbol_found = True
-                matched_spans = py_symbols[claim.symbol]
-            else:
-                # Try leaf symbol name if dotted name was used
-                leaf = claim.symbol.split(".")[-1]
-                if leaf in py_symbols:
+            parse_ok, py_symbols, defined_classes, ast_identifiers = _extract_python_ast_info(content)
+            if parse_ok:
+                if claim.symbol in py_symbols:
                     symbol_found = True
-                    matched_spans = py_symbols[leaf]
-                else:
-                    # Fallback to generic identifier search for imported/used symbols
-                    generic_lines = _find_generic_symbol_lines(content, claim.symbol)
-                    if generic_lines:
+                    matched_spans = py_symbols[claim.symbol]
+                elif "." in claim.symbol:
+                    prefix, leaf = claim.symbol.rsplit(".", 1)
+                    prefix_root = prefix.split(".")[0]
+                    if prefix in defined_classes or prefix_root in defined_classes:
+                        symbol_found = False
+                    elif leaf in py_symbols:
                         symbol_found = True
-                        matched_spans = [(ln, ln) for ln in generic_lines[:5]]
+                        matched_spans = py_symbols[leaf]
+                    elif leaf in ast_identifiers:
+                        symbol_found = True
+                        matched_spans = [(ln, ln) for ln in ast_identifiers[leaf][:5]]
+                elif claim.symbol in ast_identifiers:
+                    symbol_found = True
+                    matched_spans = [(ln, ln) for ln in ast_identifiers[claim.symbol][:5]]
+            else:
+                generic_lines = _find_generic_symbol_lines(
+                    content, claim.symbol, suffix=resolved.suffix
+                )
+                if generic_lines:
+                    symbol_found = True
+                    matched_spans = [(ln, ln) for ln in generic_lines[:5]]
         else:
-            generic_lines = _find_generic_symbol_lines(content, claim.symbol)
+            generic_lines = _find_generic_symbol_lines(
+                content, claim.symbol, suffix=resolved.suffix
+            )
             if generic_lines:
                 symbol_found = True
                 matched_spans = [(ln, ln) for ln in generic_lines[:5]]
@@ -261,6 +580,52 @@ def verify_code_reference(
                     },
                 ),
             )
+
+        if claim.line_start is not None and matched_spans:
+            line_end = claim.line_end if claim.line_end is not None else claim.line_start
+            overlaps = any(
+                not (line_end < span_start or claim.line_start > span_end)
+                for span_start, span_end in matched_spans
+            )
+            if not overlaps:
+                return (
+                    Finding(
+                        dimension="code_reference",
+                        status=FindingStatus.FAIL,
+                        code="SYMBOL_LINE_MISMATCH",
+                        message=(
+                            f"Symbol '{claim.symbol}' in '{claim.file_path}' does not overlap "
+                            f"cited line(s) {claim.line_start}-{line_end} (actual spans: {matched_spans[:5]})."
+                        ),
+                        claim=claim.to_dict(),
+                        evidence={
+                            "file_path": claim.file_path,
+                            "symbol": claim.symbol,
+                            "claimed_start": claim.line_start,
+                            "claimed_end": line_end,
+                            "actual_spans": matched_spans[:5],
+                        },
+                    ),
+                    RemediationStep(
+                        code="SYMBOL_LINE_MISMATCH",
+                        dimension="code_reference",
+                        action=(
+                            f"Correct the cited line range for '{claim.symbol}' in '{claim.file_path}' "
+                            f"(found around lines {matched_spans[0][0]}-{matched_spans[0][1]})."
+                        ),
+                        suggested_tool="truth_gate_check_references",
+                        suggested_args={
+                            "references": [
+                                {
+                                    "file_path": claim.file_path,
+                                    "symbol": claim.symbol,
+                                    "line_start": matched_spans[0][0],
+                                    "line_end": matched_spans[0][1],
+                                }
+                            ]
+                        },
+                    ),
+                )
 
         return (
             Finding(

@@ -38,12 +38,25 @@ class CommandReceipt:
     cwd: str
     stdout_tail: str = ""
     stderr_tail: str = ""
+    categories: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        normalized: list[str] = []
+        if self.category:
+            normalized.append(str(self.category))
+        for cat in self.categories or []:
+            c = str(cat).strip()
+            if c and c not in normalized:
+                normalized.append(c)
+        self.categories = normalized or (["custom"] if not self.category else [self.category])
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "CommandReceipt":
+        raw_cats = data.get("categories")
+        parsed_cats = [str(c) for c in raw_cats if isinstance(c, str) and c.strip()] if isinstance(raw_cats, list) else []
         return cls(
             receipt_id=str(data["receipt_id"]),
             command=str(data["command"]),
@@ -55,6 +68,7 @@ class CommandReceipt:
             cwd=str(data.get("cwd", "")),
             stdout_tail=str(data.get("stdout_tail", "")),
             stderr_tail=str(data.get("stderr_tail", "")),
+            categories=parsed_cats,
         )
 
 
