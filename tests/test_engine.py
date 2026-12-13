@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
+
+from tests.command_helpers import python_command
 
 from truth_gate import GateDecision, TruthGateEngine
 
@@ -77,12 +80,12 @@ class TestTruthGateEngine(unittest.TestCase):
         self.assertEqual(v1.findings[0].code, "MISSING_RECEIPT")
         self.assertTrue(len(v1.missing_evidence) >= 1)
 
-        self.engine.run_command("python3 -c 'import sys; sys.exit(1)'", category="test")
+        self.engine.run_command(python_command('import sys; sys.exit(1)'), category="test")
         v2 = self.engine.evaluate("All tests passed.")
         self.assertEqual(v2.decision, GateDecision.BLOCKED)
         self.assertEqual(v2.findings[0].code, "FAILED_RECEIPT")
 
-        self.engine.run_command("python3 -c 'print(\"ok\")'", category="test")
+        self.engine.run_command(python_command('print("ok")'), category="test")
         v3 = self.engine.evaluate("所有单元测试已全部通过。")
         self.assertEqual(v3.decision, GateDecision.APPROVED)
         self.assertTrue(v3.allowed)
@@ -98,7 +101,7 @@ class TestTruthGateEngine(unittest.TestCase):
         self.assertEqual(v4.decision, GateDecision.BLOCKED)
         self.assertEqual(v4.findings[0].code, "STALE_RECEIPT")
 
-        self.engine.run_command("python3 -c 'print(\"ok\")'", category="test")
+        self.engine.run_command(python_command('print("ok")'), category="test")
         v5 = self.engine.evaluate("测试已通过。")
         self.assertEqual(v5.decision, GateDecision.APPROVED)
 
@@ -185,7 +188,7 @@ class TestTruthGateEngine(unittest.TestCase):
 
     def test_p0_1_editing_already_dirty_file_invalidates_receipt(self) -> None:
         (self.root / "src" / "auth.py").write_text("x = 2\n", encoding="utf-8")
-        self.engine.run_command("python3 -c 'print(1)'", category="test")
+        self.engine.run_command(python_command('print(1)'), category="test")
         v1 = self.engine.evaluate("All tests passed.")
         self.assertEqual(v1.decision, GateDecision.APPROVED)
 
@@ -195,7 +198,7 @@ class TestTruthGateEngine(unittest.TestCase):
         self.assertEqual(v2.findings[0].code, "STALE_RECEIPT")
 
     def test_p0_2_unignored_truth_gate_does_not_self_invalidate_or_fake_changes(self) -> None:
-        self.engine.run_command("python3 -c 'print(1)'", category="test")
+        self.engine.run_command(python_command('print(1)'), category="test")
         v_test = self.engine.evaluate("All tests passed.")
         self.assertEqual(v_test.decision, GateDecision.APPROVED)
 
@@ -373,7 +376,7 @@ class TestTruthGateEngine(unittest.TestCase):
         self.assertEqual(v_base.decision, GateDecision.APPROVED)
 
     def test_p1_9_target_filtering_and_trivial_command_bypass(self) -> None:
-        self.engine.run_command("python3 -c 'print(1)'", category="test")
+        self.engine.run_command(python_command('print(1)'), category="test")
         v_target = self.engine.evaluate(
             "Tests passed.",
             explicit_claims=[
@@ -384,9 +387,9 @@ class TestTruthGateEngine(unittest.TestCase):
         self.assertTrue(any(f.code == "MISSING_RECEIPT" for f in v_target.findings))
 
         for bad_cmd in (
-            "true",
+            "rem" if os.name == "nt" else "true",
             "echo all tests passed",
-            "python3 -c 'import sys; sys.exit(1)' || true",
+            python_command('import sys; sys.exit(1)') + ' || ' + python_command('pass'),
         ):
             self.engine.clear_ledger()
             self.engine.run_command(bad_cmd, category="test")
@@ -686,12 +689,12 @@ class TestTruthGateEngine(unittest.TestCase):
 
         (self.root / "logs").mkdir()
         (self.root / "logs" / "run.log").write_text("log1\n", encoding="utf-8")
-        cfg_engine.run_command("python3 -c 'print(1)'", category="test")
+        cfg_engine.run_command(python_command('print(1)'), category="test")
         (self.root / "logs" / "run.log").write_text("log2\n", encoding="utf-8")
         self.assertEqual(cfg_engine.evaluate("All tests passed.").decision, GateDecision.APPROVED)
 
         for i in range(4):
-            cfg_engine.run_command(f"python3 -c 'print({i})'", category="test")
+            cfg_engine.run_command(python_command(f"print({i})"), category="test")
         self.assertEqual(cfg_engine.ledger_status()["receipt_count"], 2)
 
         # Fallback to pyproject.toml [tool.truth_gate]

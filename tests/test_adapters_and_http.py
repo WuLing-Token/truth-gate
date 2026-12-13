@@ -13,6 +13,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from tests.command_helpers import python_command
+
 from truth_gate import GateDecision, TruthGateEngine
 from truth_gate.adapters import SUPPORTED_HOSTS, build_adapter_files, write_adapter_files
 from truth_gate.mcp_server import TruthGateMCPServer
@@ -218,7 +220,7 @@ class TestAdaptersAndHTTPTransport(unittest.TestCase):
                             "params": {
                                 "name": "truth_gate_run_command",
                                 "arguments": {
-                                    "command": f"python3 -c 'print({idx})'",
+                                    "command": python_command(f"print({idx})"),
                                     "category": "test",
                                 },
                             },
@@ -283,7 +285,8 @@ class TestAdaptersAndHTTPTransport(unittest.TestCase):
         fake_root.mkdir()
         files = build_adapter_files("claude", spaced_ws, truth_gate_root=fake_root)
         pip_cmd = json.loads(files[".claude/truth-gate-hooks.json"])["hooks"]["Stop"][0]["hooks"][0]["command"]
-        self.assertIn("python3 -m truth_gate.claude_hook", pip_cmd)
+        expected_python = "python" if os.name == "nt" else "python3"
+        self.assertIn(f"{expected_python} -m truth_gate.claude_hook", pip_cmd)
 
     def test_claude_stop_hook_runs_without_pythonpath_and_blocks(self) -> None:
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -327,7 +330,7 @@ class TestAdaptersAndHTTPTransport(unittest.TestCase):
         # 2. Explicit --workspace overrides payload cwd
         other_cwd = self.workspace / "other_cwd"
         other_cwd.mkdir()
-        TruthGateEngine(self.workspace).run_command("python3 -c 'print(1)'", category="test")
+        TruthGateEngine(self.workspace).run_command(python_command('print(1)'), category="test")
 
         proc_ws = subprocess.run(
             [sys.executable, str(hook_script), "--workspace", str(self.workspace)],
@@ -373,9 +376,7 @@ class TestAdaptersAndHTTPTransport(unittest.TestCase):
         engine = TruthGateEngine(self.workspace)
         started = time.monotonic()
         receipt = engine.run_command(
-            "python3 -c 'import subprocess, sys, time; "
-            "subprocess.Popen([sys.executable, \"-c\", \"import time; time.sleep(10)\"]); "
-            "time.sleep(10)'",
+            python_command('import subprocess, sys, time; subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"]); time.sleep(10)'),
             category="test",
             timeout_seconds=1,
         )
@@ -511,7 +512,7 @@ class TestAdaptersAndHTTPTransport(unittest.TestCase):
             return rc, buf.getvalue()
 
         # run --cwd --timeout
-        rc_run, out_run = run_cli("run", "--cwd", "sub", "--timeout", "10", "--category", "test", "python3 -c 'print(42)'")
+        rc_run, out_run = run_cli("run", "--cwd", "sub", "--timeout", "10", "--category", "test", python_command('print(42)'))
         self.assertEqual(rc_run, 0)
         self.assertEqual(json.loads(out_run)["cwd"], "sub")
 

@@ -45,7 +45,7 @@ Pure Python 3.11+ standard library. Zero runtime dependencies.
 ## What gets checked
 
 1. **Test / build / lint / typecheck receipts**  
-   Commands run through `truth_gate_run_command` record their exit code and a SHA-256 fingerprint of the workspace. If any file changes after a passing run, that receipt is marked `STALE_RECEIPT` and blocked until re-run.
+   Commands run through `truth_gate_run_command` record their exit code and a SHA-256 fingerprint of the workspace. Changes to tracked verification inputs during execution invalidate the receipt (`WORKSPACE_CHANGED_DURING_RUN`); changes after execution produce `STALE_RECEIPT`. Both require a new run on stable inputs. Use `ignored_paths` for generated outputs. Pipelines, `||`, and command lists cannot substantiate success claims because their final status can hide an earlier failure; success-preserving `&&` chains remain supported.
 2. **File paths, line numbers, and symbols**  
    Verifies referenced paths exist inside the workspace, line ranges are in bounds, and cited symbols exist (via `ast` for Python, declaration/token matching for JS/TS/Go/Rust/etc.).
 3. **Git diff consistency**  

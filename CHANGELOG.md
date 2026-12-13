@@ -5,6 +5,21 @@ All notable changes to **Truth-Gate** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Reject success evidence from pipelines and failure-overriding shell lists while retaining `&&` verification chains.
+- Persist and reject receipts whose workspace inputs changed during execution, including after reload or source reversion.
+- Recheck Claude Stop-hook continuations rather than treating `stop_hook_active` as approval.
+- Verify symbol deletion against baseline/current definitions instead of removed call sites.
+- Contain Windows commands in kill-on-close Job Objects before resuming the shell; timeout terminates descendants as well as the shell.
+- Mask generic-language string/template text before symbol matching while preserving JavaScript template expressions and line coordinates.
+- Preserve command receipts when output contains undecodable bytes.
+
+### Changed
+- Make test/benchmark subprocess commands use the current Python interpreter and host-shell quoting.
+- Add focused review regressions and Ubuntu/Windows CI on Python 3.11–3.13 with warnings treated as errors.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

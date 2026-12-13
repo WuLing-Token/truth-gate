@@ -37,6 +37,12 @@ To enforce `truth-gate` even if the model forgets to call `truth_gate_verify_res
 }
 ```
 
+The hook verifies each new draft, including continuations with `stop_hook_active=true`.
+That flag does not mean the evidence passed. Claude Code applies its own Stop-hook
+continuation limit; a host override, disabled hook, or interrupted session cannot
+be represented as Truth-Gate approval. Check the gate verdict when enforcing an
+external delivery policy.
+
 If installed via `pip install -e .`, you can also invoke the bundled module directly:
 
 ```json

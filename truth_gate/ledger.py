@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .models import CommandReceipt
+from .windows_process import WindowsCommandJob
 
 IGNORED_DIRS = {
     ".git",
@@ -562,16 +563,25 @@ class EvidenceLedger:
             resolved_category = inferred[0]
             resolved_categories = inferred
 
+        fingerprint_before = self.current_fingerprint()
         started = time.monotonic()
-        proc = subprocess.Popen(
-            command,
-            shell=True,
-            cwd=str(exec_cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=(os.name != "nt"),
-        )
+        job = WindowsCommandJob() if os.name == "nt" else None
+        try:
+            start = job.start if job else subprocess.Popen
+            proc = start(
+                command,
+                shell=True,
+                cwd=str(exec_cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                start_new_session=(os.name != "nt"),
+            )
+        except BaseException:
+            if job:
+                job.close()
+            raise
         try:
             stdout_full, stderr_full = proc.communicate(timeout=timeout_seconds)
             exit_code = proc.returncode if proc.returncode is not None else 1
@@ -587,7 +597,7 @@ class EvidenceLedger:
                 except OSError:
                     proc.kill()
             else:
-                proc.kill()
+                job.terminate()
             try:
                 raw_out, raw_err = proc.communicate(timeout=5)
             except subprocess.TimeoutExpired:
@@ -606,6 +616,9 @@ class EvidenceLedger:
             stderr_tail = (
                 (raw_err or "") + f"\nCommand timed out after {timeout_seconds}s."
             ).strip()[-1500:]
+        finally:
+            if job:
+                job.close()
 
         duration_ms = int((time.monotonic() - started) * 1000)
         fingerprint = self.current_fingerprint()
@@ -619,6 +632,7 @@ class EvidenceLedger:
             timestamp=time.time(),
             duration_ms=duration_ms,
             workspace_fingerprint=fingerprint,
+            workspace_changed_during_run=fingerprint_before != fingerprint,
             cwd=exec_cwd.relative_to(self.workspace_root).as_posix()
             if exec_cwd != self.workspace_root
             else ".",
@@ -651,7 +665,7 @@ class EvidenceLedger:
             age = round(now - r.timestamp, 1)
             fp_match = r.workspace_fingerprint == current_fp
             within_ttl = age <= max_age_seconds
-            fresh = fp_match and within_ttl
+            fresh = fp_match and within_ttl and not r.workspace_changed_during_run
             items.append(
                 {
                     "receipt_id": r.receipt_id,
@@ -665,7 +679,9 @@ class EvidenceLedger:
                         None
                         if fresh
                         else (
-                            "workspace_modified_after_run"
+                            "workspace_changed_during_run"
+                            if r.workspace_changed_during_run
+                            else "workspace_modified_after_run"
                             if not fp_match
                             else "receipt_expired"
                         )

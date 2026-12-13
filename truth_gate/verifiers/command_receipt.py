@@ -66,6 +66,12 @@ def _detect_trivial_or_masked_command(command: str) -> str | None:
     if re.search(r"\|\|\s*(?:true\b|:(?=\s|$|;|&|\|)|exit\s+0\b|echo\b)", unquoted, re.I):
         return "masked_failure_command"
 
+    # A single shell status cannot prove earlier pipeline/list commands passed.
+    # Keep && chains, whose zero status requires every step to succeed, and
+    # ordinary descriptor redirection (e.g. 2>&1).
+    if re.search(r"\||;|[\r\n]|(?<![&<>])&(?!&)", unquoted):
+        return "unverifiable_compound_status"
+
     segments = [seg.strip() for seg in re.split(r"&&|\|\||;|\|", unquoted) if seg.strip()]
     if not segments:
         return "empty_command"
@@ -135,6 +141,25 @@ def verify_command_receipt(
     # Evaluate the most recent matching receipt first
     latest = max(matching, key=lambda r: r.timestamp)
     age = round(now - latest.timestamp, 1)
+
+    if latest.workspace_changed_during_run:
+        return (
+            Finding(
+                dimension="command_receipt",
+                status=FindingStatus.FAIL,
+                code="WORKSPACE_CHANGED_DURING_RUN",
+                message=f"Workspace changed while `{latest.command}` ran; its result cannot prove the current state.",
+                claim=claim.to_dict(),
+                evidence={"receipt_id": latest.receipt_id, "command": latest.command},
+            ),
+            RemediationStep(
+                code="WORKSPACE_CHANGED_DURING_RUN",
+                dimension="command_receipt",
+                action=f"Stop edits to verification inputs and re-run `{latest.command}` on a stable workspace.",
+                suggested_tool="truth_gate_run_command",
+                suggested_args={"command": latest.command, "category": wanted_category},
+            ),
+        )
 
     if latest.exit_code != 0:
         finding = Finding(
