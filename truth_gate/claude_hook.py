@@ -90,8 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(payload, dict):
         return 0
 
-    if payload.get("stop_hook_active"):
-        return 0
+    # A Stop-hook continuation is not approval: verify the new draft and
+    # receipts again. Claude Code owns the continuation limit.
 
     candidate = _extract_candidate_text(payload)
     if not candidate:

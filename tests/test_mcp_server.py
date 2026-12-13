@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.command_helpers import python_command
+
 
 class TestTruthGateMCPServer(unittest.TestCase):
     def setUp(self) -> None:
@@ -102,7 +104,7 @@ class TestTruthGateMCPServer(unittest.TestCase):
                     "params": {
                         "name": "truth_gate_run_command",
                         "arguments": {
-                            "command": "python3 -c 'print(123)'",
+                            "command": python_command('print(123)'),
                             "category": "test",
                         },
                     },
@@ -151,7 +153,7 @@ class TestTruthGateMCPServer(unittest.TestCase):
                     "method": "tools/call",
                     "params": {
                         "name": "truth_gate_run_command",
-                        "arguments": {"command": "python3 -c 'print(1)'", "timeout_seconds": None},
+                        "arguments": {"command": python_command('print(1)'), "timeout_seconds": None},
                     },
                 }
             )

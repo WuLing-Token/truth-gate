@@ -39,6 +39,7 @@ class CommandReceipt:
     stdout_tail: str = ""
     stderr_tail: str = ""
     categories: list[str] = field(default_factory=list)
+    workspace_changed_during_run: bool = False
 
     def __post_init__(self) -> None:
         normalized: list[str] = []
@@ -69,6 +70,7 @@ class CommandReceipt:
             stdout_tail=str(data.get("stdout_tail", "")),
             stderr_tail=str(data.get("stderr_tail", "")),
             categories=parsed_cats,
+            workspace_changed_during_run=bool(data.get("workspace_changed_during_run", False)),
         )
 
 

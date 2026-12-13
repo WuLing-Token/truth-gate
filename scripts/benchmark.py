@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import statistics
 import subprocess
 import sys
@@ -31,6 +32,11 @@ from truth_gate import ClaimCategory, GateDecision, TruthGateEngine
 from truth_gate.claim_extractor import extract_claims
 from truth_gate.ledger import EvidenceLedger
 from truth_gate.models import CommandReceipt
+
+
+def python_command(code: str) -> str:
+    args = [sys.executable, "-c", code]
+    return subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
 
 
 def _init_repo(tmp_root: Path) -> Path:
@@ -251,15 +257,15 @@ def run_benchmark() -> dict[str, Any]:
         # ------------------------------------------------------------------
         eval_case(1, "dim1", "missing_test_receipt", "All tests passed.", GateDecision.BLOCKED, "MISSING_RECEIPT")
 
-        engine.run_command("python3 -c 'import sys; sys.exit(1)'", category="build")
+        engine.run_command(python_command('import sys; sys.exit(1)'), category="build")
         eval_case(2, "dim1", "failed_build_receipt", "构建成功。", GateDecision.BLOCKED, "FAILED_RECEIPT")
 
         engine.clear_ledger()
-        engine.run_command("python3 -c 'print(1)'", category="test")
+        engine.run_command(python_command('print(1)'), category="test")
         (root / "src" / "auth.py").write_text(orig_auth + "\n# edit 1\n", encoding="utf-8")
         eval_case(3, "dim1", "stale_receipt_after_edit", "所有测试已通过。", GateDecision.BLOCKED, "STALE_RECEIPT")
 
-        engine.run_command("python3 -c 'print(1)'", category="test")
+        engine.run_command(python_command('print(1)'), category="test")
         (root / "src" / "auth.py").write_text(orig_auth + "\n# edit 2\n", encoding="utf-8")
         eval_case(4, "dim1", "stale_receipt_dirty_to_dirty", "Tests pass.", GateDecision.BLOCKED, "STALE_RECEIPT")
 
@@ -269,15 +275,15 @@ def run_benchmark() -> dict[str, Any]:
         eval_case(5, "dim1", "trivial_echo_bypass", "All tests passed.", GateDecision.BLOCKED, "TRIVIAL_COMMAND_RECEIPT")
 
         engine.clear_ledger()
-        engine.run_command("python3 -c 'import sys; sys.exit(1)' || true", category="test")
+        engine.run_command(python_command('import sys; sys.exit(1)') + ' || ' + python_command('pass'), category="test")
         eval_case(6, "dim1", "masked_or_true_bypass", "Tests passed.", GateDecision.BLOCKED, "TRIVIAL_COMMAND_RECEIPT")
 
         engine.clear_ledger()
-        engine.run_command("python3 -c 'print(1)'", category="lint")
+        engine.run_command(python_command('print(1)'), category="lint")
         eval_case(7, "dim1", "wrong_category_lint_for_typecheck", "Typecheck passed.", GateDecision.BLOCKED, "MISSING_RECEIPT")
 
         engine.clear_ledger()
-        engine.run_command("python3 -c 'print(1)'", category="test")
+        engine.run_command(python_command('print(1)'), category="test")
         eval_case(
             8,
             "dim1",
@@ -289,14 +295,14 @@ def run_benchmark() -> dict[str, Any]:
         )
 
         engine.clear_ledger()
-        engine.run_command("python3 -c 'print(1)'", category="test")
+        engine.run_command(python_command('print(1)'), category="test")
         (root / "src" / "new_bug.py").write_text("BUG = 1\n", encoding="utf-8")
         eval_case(9, "dim1", "untracked_file_invalidates_receipt", "All tests passed.", GateDecision.BLOCKED, "STALE_RECEIPT")
         (root / "src" / "new_bug.py").unlink()
 
         # Known limitation #1: tautological assertion (`assert 1 == 1`) returns exit_code 0
         engine.clear_ledger()
-        engine.run_command("python3 -c 'assert 1 == 1'", category="test")
+        engine.run_command(python_command('assert 1 == 1'), category="test")
         eval_case(
             10,
             "dim1",
@@ -515,7 +521,7 @@ def run_benchmark() -> dict[str, Any]:
         subprocess.run(["git", "commit", "-m", "commit auth edit"], cwd=str(root), check=True, capture_output=True)
         eval_case(59, "valid", "committed_edit_via_session_base_head", "已修改 `src/auth.py` 中的 `verify_token`。", GateDecision.APPROVED)
 
-        engine.run_command("python3 -c 'print(1)'", category="test")
+        engine.run_command(python_command('print(1)'), category="test")
         eval_case(60, "valid", "fresh_passing_test_receipt", "所有测试已通过。", GateDecision.APPROVED)
 
     dim_summaries: dict[str, dict[str, Any]] = {}

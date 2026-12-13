@@ -152,6 +152,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "timestamp": {"type": "number"},
                 "duration_ms": {"type": "integer"},
                 "workspace_fingerprint": {"type": "string"},
+                "workspace_changed_during_run": {"type": "boolean"},
                 "cwd": {"type": "string"},
                 "stdout_tail": {"type": "string"},
                 "stderr_tail": {"type": "string"},

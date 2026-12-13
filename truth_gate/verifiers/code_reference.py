@@ -165,7 +165,7 @@ def _extract_python_symbols(source: str) -> dict[str, list[tuple[int, int]]]:
 
 
 def _strip_comments_preserving_lines(source: str, suffix: str = "") -> str:
-    """Strip comments from non-Python source files while preserving exact line numbers."""
+    """Mask comments/literal text, retaining code and exact line coordinates."""
     ext = suffix.lower()
     use_c_comments = ext in {
         ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".rs", ".java",
@@ -182,77 +182,90 @@ def _strip_comments_preserving_lines(source: str, suffix: str = "") -> str:
         return source
 
     out: list[str] = []
-    i = 0
     n = len(source)
     allow_backtick = ext in {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".go", ".vue", ".svelte"}
+    template_interpolation = allow_backtick and ext != ".go"
 
-    while i < n:
-        ch = source[i]
-        # Preserve strings so URLs like "https://..." are not stripped as comments
-        if ch in ('"', "'") or (allow_backtick and ch == "`"):
-            quote = ch
+    def mask(text: str) -> None:
+        out.extend("\n" if ch == "\n" else " " for ch in text)
+
+    def scan_string(i: int) -> int:
+        quote = source[i]
+        width = 3 if ext == ".py" and source.startswith(quote * 3, i) else 1
+        closing = quote * width
+        mask(closing)
+        i += width
+        while i < n:
+            if source.startswith(closing, i):
+                mask(closing)
+                return i + width
+            if source[i] == "\\" and not (quote == "`" and ext == ".go"):
+                mask(source[i:i + 2])
+                i += 2
+            elif quote == "`" and template_interpolation and source.startswith("${", i):
+                mask("${")
+                i = scan_code(i + 2, expression=True)
+            else:
+                mask(source[i])
+                i += 1
+        return i
+
+    def scan_code(i: int, expression: bool = False) -> int:
+        depth = 1
+        while i < n:
+            ch = source[i]
+            if expression and ch == "}":
+                depth -= 1
+                if depth == 0:
+                    mask(ch)
+                    return i + 1
+            elif expression and ch == "{":
+                depth += 1
+
+            if ch in ('"', "'") or (allow_backtick and ch == "`"):
+                # Rust lifetimes ('a, 'static) are code, not character literals.
+                lifetime = re.match(r"'[A-Za-z_]\w*", source[i:]) if ext == ".rs" and ch == "'" else None
+                if not lifetime or source.startswith("'", i + lifetime.end()):
+                    i = scan_string(i)
+                    continue
+
+            if (use_c_comments or use_sql_comments) and source.startswith("/*", i):
+                end = source.find("*/", i + 2)
+                end = n if end < 0 else end + 2
+                mask(source[i:end])
+                i = end
+                continue
+
+            if use_html_comments and source.startswith("<!--", i):
+                end = source.find("-->", i + 4)
+                end = n if end < 0 else end + 3
+                mask(source[i:end])
+                i = end
+                continue
+
+            if (
+                (use_c_comments and source.startswith("//", i))
+                or (use_sql_comments and source.startswith("--", i))
+                or (use_hash_comments and ch == "#")
+            ):
+                end = source.find("\n", i)
+                end = n if end < 0 else end
+                mask(source[i:end])
+                i = end
+                continue
+
             out.append(ch)
             i += 1
-            while i < n:
-                c = source[i]
-                out.append(c)
-                if c == "\\" and i + 1 < n and quote != "`":
-                    i += 1
-                    out.append(source[i])
-                    i += 1
-                    continue
-                i += 1
-                if c == quote:
-                    break
-            continue
+        return i
 
-        if (use_c_comments or use_sql_comments) and source.startswith("/*", i):
-            out.append("  ")
-            i += 2
-            while i < n and not source.startswith("*/", i):
-                out.append("\n" if source[i] == "\n" else " ")
-                i += 1
-            if i < n:
-                out.append("  ")
-                i += 2
-            continue
-
-        if use_html_comments and source.startswith("<!--", i):
-            out.append("    ")
-            i += 4
-            while i < n and not source.startswith("-->", i):
-                out.append("\n" if source[i] == "\n" else " ")
-                i += 1
-            if i < n:
-                out.append("   ")
-                i += 3
-            continue
-
-        if use_c_comments and source.startswith("//", i):
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-
-        if use_sql_comments and source.startswith("--", i):
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-
-        if use_hash_comments and ch == "#":
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-
-        out.append(ch)
-        i += 1
+    scan_code(0)
 
     return "".join(out)
 
 
-def _find_generic_symbol_lines(source: str, symbol: str, suffix: str = "") -> list[int]:
+def _find_generic_symbol_lines(
+    source: str, symbol: str, suffix: str = "", *, definitions_only: bool = False
+) -> list[int]:
     """Find definition or exact identifier lines for non-Python files (JS/TS/Go/Rust/etc.)."""
     cleaned = _strip_comments_preserving_lines(source, suffix=suffix)
     base_name = symbol.split(".")[-1]
@@ -278,7 +291,7 @@ def _find_generic_symbol_lines(source: str, symbol: str, suffix: str = "") -> li
         if any(p.search(line) for p in decl_patterns):
             matched_lines.append(idx)
 
-    if matched_lines:
+    if matched_lines or definitions_only:
         return matched_lines
 
     # Fallback: exact word-boundary identifier match anywhere in comment-stripped source

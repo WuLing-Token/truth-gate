@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Tuple
 
 from ..models import Claim, Finding, FindingStatus, RemediationStep
-from .code_reference import _extract_python_symbols
+from .code_reference import _extract_python_ast_info, _extract_python_symbols, _find_generic_symbol_lines
 
 
 @dataclass
@@ -21,6 +21,7 @@ class GitChangeSnapshot:
     deleted_files: set[str] = field(default_factory=set)
     diff_by_file: dict[str, str] = field(default_factory=dict)
     changed_lines_by_file: dict[str, set[int]] = field(default_factory=dict)
+    base_ref: str = "HEAD"
 
     @property
     def all_changed_files(self) -> set[str]:
@@ -230,7 +231,7 @@ def get_git_change_snapshot(
     if git_root is None:
         return GitChangeSnapshot(is_git_repo=False, workspace_root=root)
 
-    snap = GitChangeSnapshot(is_git_repo=True, workspace_root=root)
+    snap = GitChangeSnapshot(is_git_repo=True, workspace_root=root, base_ref=base_ref or "HEAD")
 
     try:
         rel_ws = root.relative_to(git_root).as_posix()
@@ -377,6 +378,36 @@ def get_git_change_snapshot(
                     pass
 
     return snap
+
+
+def _symbol_was_deleted(snapshot: GitChangeSnapshot, target_file: str, symbol: str) -> bool:
+    """Require a definition in the baseline and its absence in the current file."""
+    root = snapshot.workspace_root
+    if root is None:
+        return False
+    git_root = _git_toplevel(root)
+    if git_root is None:
+        return False
+    target = (root / target_file).resolve()
+    try:
+        target.relative_to(root)
+        repo_path = target.relative_to(git_root).as_posix()
+    except ValueError:
+        return False
+    rc, before = _run_git(root, ["show", f"{snapshot.base_ref}:{repo_path}"])
+    if rc != 0:
+        return False
+    try:
+        after = target.read_text(encoding="utf-8") if target.exists() else ""
+    except (OSError, UnicodeError):
+        return False
+    if target.suffix == ".py":
+        before_ok, before_symbols, _, _ = _extract_python_ast_info(before)
+        after_ok, after_symbols, _, _ = _extract_python_ast_info(after)
+        return before_ok and after_ok and symbol in before_symbols and symbol not in after_symbols
+    return bool(_find_generic_symbol_lines(before, symbol, target.suffix, definitions_only=True)) and not bool(
+        _find_generic_symbol_lines(after, symbol, target.suffix, definitions_only=True)
+    )
 
 
 def verify_diff_consistency(
@@ -548,8 +579,7 @@ def verify_diff_consistency(
         leaf_symbol = claim.symbol.split(".")[-1]
         sym_pattern = rf"\b{re.escape(leaf_symbol)}\b"
         if action == "deleted":
-            removed_only = _extract_removed_diff_lines(raw_diff)
-            symbol_in_diff = bool(re.search(sym_pattern, removed_only))
+            symbol_in_diff = _symbol_was_deleted(snapshot, target_file, claim.symbol)
         else:
             use_hunk_headers = not (
                 target_file.endswith(".py")
@@ -578,7 +608,11 @@ def verify_diff_consistency(
                     code="SYMBOL_NOT_IN_DIFF",
                     message=(
                         f"Claimed symbol '{claim.symbol}' in '{target_file}' was {action}, "
-                        f"but '{leaf_symbol}' does not overlap any changed diff lines."
+                        + (
+                            "but its definition was not proven present in the baseline and absent now."
+                            if action == "deleted"
+                            else f"but '{leaf_symbol}' does not overlap any changed diff lines."
+                        )
                     ),
                     claim=claim.to_dict(),
                     evidence={"claimed_file": target_file, "claimed_symbol": claim.symbol},

@@ -9,9 +9,13 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: [ "3.11", "3.12", "3.13" ]
 
     steps:
@@ -24,4 +28,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Run unit and MCP integration tests
-        run: python3 -W default -m unittest discover -s tests -v
+        run: python -W error -m unittest discover -s tests -v
+
+      - name: Run reproducible benchmark
+        if: matrix.python-version == '3.13'
+        run: python -W error scripts/benchmark.py
